@@ -63,7 +63,7 @@
     "@opencode/client": "2.3.2",
     "@opencode/plugin": "2.3.2",
     "@types/bun": "^1.4.3",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.11",
     "husky": "^9.1.7",
     "solid-js": "1.9.12",
     "typescript": "7.0.2"
