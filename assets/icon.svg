@@ -1,17 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="ghost">
 <title>ghost</title>
-<desc>A ghost with a terminal prompt for a face.</desc>
+<desc>A ghost whose right eye is a text cursor, trailed by its dimmed echo.</desc>
 <style>
 .tile{fill:#15171e}.edge{fill:none;stroke:#2c303b;stroke-width:2}
-.body{fill:#e8eaf0}.prompt{fill:none;stroke:#15171e;stroke-width:6;stroke-linecap:round;stroke-linejoin:round}
+.echo{fill:#3d4250}.body{fill:#e8eaf0;stroke:#15171e;stroke-width:6;paint-order:stroke}
+.eye{fill:#15171e}
+.cursor{fill:#ff9e3d}
 .word{fill:#1b1f27}
 @media (prefers-color-scheme: dark){.word{fill:#eef0f5}.edge{stroke:#3a3f4c}}
 </style>
-<g transform="translate(0 0)">
 <rect width="128" height="128" rx="30" class="tile"/>
 <rect x="1" y="1" width="126" height="126" rx="29" class="edge"/>
-<path d="M32 96V56A32 32 0 0 1 96 56V96L85.333 88L74.667 96L64 88L53.333 96L42.667 88Z" class="body"/>
-<path d="M48 49L58 58L48 67" class="prompt"/>
-<path d="M65 67H78" class="prompt"/>
-</g>
+<g transform="translate(-1 3)">
+<path d="M26 94V58A28 28 0 0 1 82 58V94A9.333 9.333 0 0 1 63.333 94A9.333 9.333 0 0 1 44.667 94A9.333 9.333 0 0 1 26 94Z" class="echo" transform="translate(22 -10)"/>
+<path d="M26 94V58A28 28 0 0 1 82 58V94A9.333 9.333 0 0 1 63.333 94A9.333 9.333 0 0 1 44.667 94A9.333 9.333 0 0 1 26 94Z" class="body"/>
+<rect x="41" y="50" width="7" height="15" rx="3.5" class="eye"/>
+<rect x="60" y="50" width="7" height="15" rx="3.5" class="cursor"/> </g>
 </svg>
