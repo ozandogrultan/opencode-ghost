@@ -9,8 +9,9 @@ import { createLifecycle } from "./lifecycle"
 import { acceptCommand, acceptShortcuts, ghostBaseLayer, ghostSuggestLayer } from "./keymap"
 import { parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
 import { createInlinePlaceholder, dimPlaceholderColor } from "./placeholder"
-import { generateSuggestion } from "./stateless"
-import { createCatalog, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
+import { SuggestionModelError } from "./errors"
+import { createMissingModels, generateSuggestion } from "./stateless"
+import { catalogLists, createCatalog, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
 type Suggestion = { sessionID: string; text: string }
@@ -22,7 +23,7 @@ function lookupComposer(marker: Renderable | undefined): ComposerLookup<Textarea
   )
 }
 
-export default Plugin.define({
+export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.define({
   id: "ghost",
   setup(context) {
     const opts = resolveOptions(context.options)
@@ -46,6 +47,7 @@ export default Plugin.define({
     let ghostColor: () => ReturnType<typeof dimPlaceholderColor>
     const diagnostics = createDiagnostics()
     const catalog = createCatalog(context.client)
+    const missingModels = createMissingModels()
 
     const note = (entry: Omit<DiagnosticEntry, "at">) => {
       const recorded = diagnostics.record(entry)
@@ -70,7 +72,7 @@ export default Plugin.define({
     const warnGeneration = (error: unknown) => {
       lifecycle.warn(() => context.ui.toast.show({
         title: "Ghost",
-        message: error instanceof Error && /^(No default small model|Invalid suggestion model)/.test(error.message)
+        message: error instanceof SuggestionModelError || error instanceof Error && /^(No default small model|Invalid suggestion model)/.test(error.message)
           ? error.message
           : "Suggestions unavailable. Use /suggest model provider/model to select a supported generation model.",
         variant: "warning",
@@ -117,19 +119,32 @@ export default Plugin.define({
           cancelSuggestion()
           return
         }
-        if (!model) return
+        if (!model) {
+          noteGeneration({ outcome: "unavailable", detail: "model catalog is empty" })
+          return
+        }
         const raw = await measure("generationMs", () => generateSuggestion(
           context.client,
           suggestionPrompt(opts.system, transcript, opts.maxChars),
           model,
           signal,
-          (error) => { failure = error; warnGeneration(error) },
-          () => canGenerate(sessionID),
+          {
+            onError: (error) => { failure = error; warnGeneration(error) },
+            allowed: () => canGenerate(sessionID),
+            retryDelays,
+            listed: (selected, current) => catalogLists(catalog, location, selected, current),
+            missing: missingModels.at(location),
+          },
         ))
         const label = modelLabel(model)
         if (signal.aborted) return
         if (failure) {
-          noteGeneration({ outcome: "error", model: label, detail: errorDetail(failure) })
+          const modelError = failure instanceof SuggestionModelError ? failure : undefined
+          noteGeneration({
+            outcome: modelError && modelError.kind !== "unavailable" ? "unavailable" : "error",
+            model: label,
+            detail: errorDetail(modelError ? modelError.cause : failure),
+          })
           return
         }
         if (!canGenerate(sessionID)) {
@@ -316,6 +331,7 @@ export default Plugin.define({
         cancelSuggestion()
         lifecycle.resetWarning()
         catalog.clear()
+        missingModels.clear()
         await updateState((draft) => { draft.model = command.model })
         cancelSuggestion()
         context.ui.toast.show({ message: `Suggestion model: ${state.model ?? opts.model ?? "OpenCode small default"}` })
@@ -421,3 +437,5 @@ export default Plugin.define({
     }
   },
 })
+
+export default createGhostPlugin()
