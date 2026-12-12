@@ -253,24 +253,35 @@ section also reports focus, keymap mode and the placeholder colour. With
   OpenTUI's public pre-render callback; host renderer changes need re-verification.
 - **Key fallthrough.** Without an eligible ghost, Tab/Right fall through to
   the host. OpenCode V2's default agent-cycle shortcut is Shift+Tab.
-- **Cost.** At most one generation call per debounced completion in the visible,
-  idle session. Re-enabling can make an additional call. Point `model` at a cheap
+- **Cost.** One generation per debounced completion in the visible, idle session,
+  plus up to four retries on model errors. Re-enabling can make an additional call. Point `model` at a cheap
   or free model.
 - **Provider compatibility.** Stateless generation support depends on the
   provider, model and authentication method; normal session generation support
   does not guarantee compatibility. Use `/suggest log` to inspect failures and
   `/suggest model provider/model` to choose a supported model.
-- Generation errors show a warning toast with the model override command,
-  once per plugin load or since the last `/suggest model` change. Message-sync
-  failures have a separate once-per-load warning. Aborts and `NONE` replies
-  produce no warning or preview.
+- Generation errors show a warning toast, once per plugin load or since the
+  last `/suggest model` change. Message-sync failures have a separate
+  once-per-load warning. Aborts and `NONE` replies produce no warning or preview.
 - Model resolution uses the session's location and a location-scoped catalog
   cache. Default-model resolution also reads effective agents. The stateless
-  endpoint has no location argument; project-only models
-  may fail server-global resolution. Invalid overrides and provider failures warn
-  without retrying through another provider or a session. A "Model unavailable"
-  reply is retried on the same model with backoff (1s to 8s), since the server
-  catalog can still be loading right after startup.
+  endpoint has no location argument; project-only models may fail server-global
+  resolution. Failures never retry through another provider or a session, and
+  `/suggest log` keeps the server's message.
+- A starting server can report a valid model as missing while its catalog loads,
+  so "not found" and "unavailable" errors retry the same model with backoff (1s,
+  2s, 4s, 8s). Ghost then reads a fresh catalog: if it lacks the model, the
+  warning says so and suggests `/suggest model`; otherwise it shows the server's
+  error. A model confirmed missing is remembered and fails at once while a fresh
+  catalog still lacks it; the memory is dropped when the model generates
+  successfully, a later catalog read lists it or comes back empty or unreadable,
+  `/suggest model` changes, or the plugin unloads.
+- Unsupported models fail without retrying and the warning suggests
+  `/suggest model`. Provider request errors, such as rejected credentials, fail
+  without retrying and show the server's error, except right after a model error
+  in the same attempt cycle, where they follow the same backoff.
+- While the catalog is empty, default-model resolution skips the turn silently
+  and records it in `/suggest log`.
 
 ## Development
 

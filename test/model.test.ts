@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseSuggestCommand, suggestionModel } from "../src/options"
 import type { AgentInfo, ModelInfo } from "@opencode/client"
-import { NO_SMALL_MODEL, createCatalog, resolveExplicitModel, resolveSmallModel, selectSmallModel, type SmallModelClient } from "../src/text"
+import { NO_SMALL_MODEL, catalogLists, createCatalog, resolveExplicitModel, resolveSmallModel, selectSmallModel, type SmallModelClient } from "../src/text"
 import { generateSuggestion } from "../src/stateless"
 import { createLifecycle } from "../src/lifecycle"
 
@@ -212,7 +212,7 @@ test("provider generation failure warns without retrying or switching provider",
   const selected = await resolveSmallModel(api, location, signal())
   const requests: unknown[] = []
   const warnings: unknown[] = []
-  await generateSuggestion({ generate: { text: async (input) => { requests.push(input); throw new Error("OAuth unsupported") } } }, "prompt", selected, signal(), (error) => warnings.push(error))
+  await generateSuggestion({ generate: { text: async (input) => { requests.push(input); throw new Error("OAuth unsupported") } } }, "prompt", selected, signal(), { onError: (error) => warnings.push(error) })
   expect(calls).toEqual(["agents", "list"])
   expect(requests).toEqual([{ prompt: "prompt", model: { providerID: "anthropic", id: "haiku" } }])
   expect(warnings).toHaveLength(1)
@@ -271,4 +271,32 @@ test("an aborted explicit catalog failure does not resolve a model", async () =>
   const controller = new AbortController()
   api.model.list = async () => { controller.abort(); throw new Error("cancelled") }
   expect(await resolveExplicitModel(api, location, controller.signal, { providerID: "primary", modelID: "chosen" })).toBeUndefined()
+})
+
+test("catalog listing check reads a fresh catalog and treats empty or failing catalogs as unknown", async () => {
+  const wanted = { providerID: "primary", modelID: "actual-small-id" }
+  const listing = async (models: ModelInfo[]) => {
+    const { api, calls } = client([], models)
+    const catalog = createCatalog(api)
+    await catalog.list(location, signal())
+    const result = await catalogLists(catalog, location, wanted, signal())
+    return { result, lists: calls.filter((call) => call === "list").length }
+  }
+  expect(await listing([model()])).toEqual({ result: true, lists: 2 })
+  expect((await listing([model({ id: "other" })])).result).toBe(false)
+  expect((await listing([model({ enabled: false })])).result).toBe(false)
+  expect((await listing([])).result).toBeUndefined()
+})
+
+test("an empty catalog resolves no default model without failing", async () => {
+  const { api } = client([], [])
+  expect(await resolveSmallModel(api, location, signal())).toBeUndefined()
+})
+
+test("an empty catalog is not cached", async () => {
+  let lists = 0
+  const catalog = createCatalog({ model: { default: async () => ({ location, data: undefined }), list: async () => ({ location, data: lists++ === 0 ? [] : [model()] }) } } as never)
+  expect((await catalog.list(location, signal())).models).toEqual([])
+  expect((await catalog.list(location, signal())).models).toHaveLength(1)
+  expect((await catalog.list(location, signal())).cached).toBe(true)
 })

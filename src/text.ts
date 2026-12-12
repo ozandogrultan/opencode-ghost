@@ -42,7 +42,8 @@ export function createCatalog(
       const hit = entries.get(key)
       if (hit && !fresh && now() - hit.at < ttlMs) return { models: hit.models, cached: true }
       const result = await client.model.list({ location }, { signal })
-      entries.set(key, { at: now(), models: result.data })
+      // An empty list usually means the server is still loading; caching it would hide models for the TTL.
+      if (result.data.length > 0) entries.set(key, { at: now(), models: result.data })
       return { models: result.data, cached: false }
     },
     clear: () => entries.clear(),
@@ -106,6 +107,8 @@ async function resolveFromCatalog(
     const info = catalog.find((model) => model.providerID === configured.providerID && model.id === configured.id)
     return withLowEffortVariant({ providerID: configured.providerID, modelID: configured.id }, info)
   }
+  // An empty catalog means the server is still loading, not that no small model exists.
+  if (catalog.length === 0) return undefined
   providerID ??= catalog.find((model) => model.enabled && isTextModel(model))?.providerID
   if (!providerID) throw new Error(NO_SMALL_MODEL)
   const model = selectSmallModel(catalog, providerID)
@@ -129,6 +132,17 @@ export async function resolveExplicitModel(
   } catch {
     return signal.aborted ? undefined : model
   }
+}
+
+export async function catalogLists(
+  catalog: Catalog,
+  location: LocationRef,
+  model: SuggestionModel,
+  signal: AbortSignal,
+): Promise<boolean | undefined> {
+  const { models } = await catalog.list(location, signal, true)
+  if (models.length === 0) return undefined
+  return models.some((info) => info.providerID === model.providerID && info.id === model.modelID && info.enabled !== false)
 }
 
 const LOW_EFFORT_VARIANTS = ["none", "minimal", "low"]

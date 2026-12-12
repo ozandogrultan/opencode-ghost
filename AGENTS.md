@@ -15,11 +15,11 @@ behaviour.
   marker, the accept keymap, and `/suggest` commands/dialog.
 - `src/options.ts`, `src/text.ts`, `src/transcript.ts`, `src/stateless.ts`,
   `src/composer.ts`, `src/lifecycle.ts`, `src/placeholder.ts`, `src/keymap.ts`,
-  `src/diagnostics.ts` —
+  `src/diagnostics.ts`, `src/errors.ts` —
   helpers (option parsing/validation, text normalization and model resolution,
   transcript building, the `generate.text` call, composer discovery/eligibility
   and pre-keymap input observation, debounce/cancellation/deduplication,
-  placeholder ownership, keymap layers, and bounded diagnostics).
+  placeholder ownership, keymap layers, bounded diagnostics, and model/provider error classification).
 - `assets/` — README logo (`logo.svg`) and square mark (`icon.svg`); wordmark is
   outlined DejaVu Sans Mono Bold paths, no font dependency.
 - `test/` — bun tests (`bun test`); `bunfig.toml` preloads OpenTUI's reactive Solid build.

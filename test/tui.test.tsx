@@ -4,7 +4,7 @@ import { testRender, type JSX } from "@opentui/solid"
 import { createEffect, createRoot, createSignal } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import type { Context } from "@opencode/plugin/tui/context"
-import plugin from "../src/tui"
+import plugin, { createGhostPlugin } from "../src/tui"
 
 type Route = { type: "home" } | { type: "session"; sessionID: string } | { type: "plugin"; id: string; name: string }
 
@@ -160,13 +160,14 @@ function makeContext(width: number, height: number) {
   }
 }
 
-function boot(width = 100, height = 40) {
+function boot(width = 100, height = 40, ghost = plugin, options: Record<string, unknown> = {}) {
   const harness = makeContext(width, height)
+  Object.assign(harness.context.options, options)
   let cleanup: (() => void) | undefined
   let disposeRoot!: () => void
   createRoot((dispose) => {
     disposeRoot = dispose
-    const result = plugin.setup(harness.context)
+    const result = ghost.setup(harness.context)
     cleanup = typeof result === "function" ? result : undefined
   })
   return { ...harness, unloadPlugin: () => cleanup?.(), unload: () => { harness.closeDialog(); cleanup?.(); disposeRoot() } }
@@ -481,6 +482,116 @@ test("accept layer has no target and its commands are enabled only for an eligib
     expect(harness.layers.every((layer) => layer.target === undefined)).toBe(true)
     const enabled = accept!.enabled as () => boolean
     expect(enabled()).toBe(false)
+  } finally {
+    harness.unload()
+  }
+})
+
+const quickRetries = () => boot(100, 40, createGhostPlugin([1, 1]))
+
+const modelNotFound = () => Object.assign(new Error("Model not found: openai/nope"), { _tag: "ModelNotFoundError", name: "ModelNotFoundError", providerID: "openai", modelID: "nope" })
+
+test("an unknown model override retries, then warns with the hint, and fails fast until the model changes", async () => {
+  const harness = quickRetries()
+  try {
+    await harness.dispatchSuggest("model openai/nope")
+    const before = harness.toasts.length
+    let generations = 0
+    const lists: unknown[] = []
+    const list = harness.clientState.modelList
+    harness.clientState.modelList = async (...args: unknown[]) => { lists.push(args[0]); return list() }
+    harness.clientState.generateText = async () => { generations++; throw modelNotFound() }
+    const turn = async (id: string) => {
+      generations = 0
+      lists.length = 0
+      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      await tick(60)
+    }
+
+    await turn("missing-1")
+    expect(generations).toBe(3)
+    expect(lists.at(-1)).toHaveProperty("location")
+    expect(harness.toasts.slice(before).map((toast) => toast.message)).toEqual([
+      "Suggestion model openai/nope was not found. Use /suggest model provider/model to select an available model.",
+    ])
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("Model not found: openai/nope")
+    expect(harness.lastAlert()?.message).toContain("no model openai/nope")
+
+    await turn("missing-2")
+    expect(generations).toBe(1)
+    expect(lists).toHaveLength(1)
+
+    await harness.dispatchSuggest("model openai/nope")
+    await turn("missing-3")
+    expect(generations).toBe(3)
+  } finally {
+    harness.unload()
+  }
+})
+
+test("exhausted retries for a listed model warn with the server error and no hint", async () => {
+  const harness = quickRetries()
+  try {
+    harness.clientState.generateText = async () => { throw new Error("Model unavailable: stub/suggest") }
+    harness.emit("session.execution.succeeded", { id: "unavailable-1", data: { sessionID: "session-a" } })
+    await tick(60)
+    expect(harness.toasts.map((toast) => toast.message)).toEqual(["Suggestions unavailable for stub/suggest: Model unavailable: stub/suggest"])
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("error stub/suggest")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("a provider request error warns with the server error, no hint, and logs as error", async () => {
+  const harness = quickRetries()
+  try {
+    harness.clientState.generateText = async () => {
+      throw Object.assign(new Error("Header 'Authorization' has invalid value"), { _tag: "ProviderRequestError", name: "ProviderRequestError" })
+    }
+    harness.emit("session.execution.succeeded", { id: "provider-1", data: { sessionID: "session-a" } })
+    await tick(60)
+    expect(harness.toasts.map((toast) => toast.message)).toEqual(["Suggestions unavailable for stub/suggest: Header 'Authorization' has invalid value"])
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("error stub/suggest")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("a successful retry produces no toast", async () => {
+  const harness = quickRetries()
+  try {
+    let calls = 0
+    harness.clientState.generateText = async () => {
+      if (++calls === 1) throw modelNotFound()
+      return { text: "run the new test suite" }
+    }
+    harness.emit("session.execution.succeeded", { id: "retry-1", data: { sessionID: "session-a" } })
+    await tick(60)
+    expect(calls).toBe(2)
+    expect(harness.toasts).toHaveLength(0)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("an empty catalog on the default model path logs without a toast", async () => {
+  const harness = boot(100, 40, plugin, { model: undefined })
+  try {
+    harness.clientState.modelList = async () => ({ data: [] })
+    harness.clientState.modelDefault = async () => ({ data: undefined })
+    let generations = 0
+    harness.clientState.generateText = async () => { generations++; return {} }
+    harness.emit("session.execution.succeeded", { id: "empty-catalog", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(generations).toBe(0)
+    expect(harness.toasts).toHaveLength(0)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("model catalog is empty")
   } finally {
     harness.unload()
   }
