@@ -142,6 +142,7 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 | ---------------- | ---------- | ------------------- | ------------------------------------------------------------- |
 | `enabled`        | `boolean`  | `true`              | Initial state; `/suggest` toggles it at runtime (persisted).  |
 | `model`          | `string`   | OpenCode small default | Explicit `provider/model` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
+| `fallbackModels` | `string[]` | `[]` | Ordered backup `provider/model` IDs. Only list providers you trust with the recent conversation. |
 | `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
@@ -183,14 +184,40 @@ configured variant uses its first supported `none`, `minimal` or `low` variant.
 Catalog IDs are used directly. The model catalog is cached for five minutes
 (cleared by `/suggest model` and re-enabling, and refetched once before reporting
 no small model when a cached catalog has no match); the agent list is read on
-each default-model resolution. No matching small
-model means a warning and no suggestion. Ghost never uses the main model as a generation fallback or retries
-with another provider. An explicit override or configured title model may use
-a different provider from the session's primary model.
+each default-model resolution. Ghost never selects the main model as an
+implicit backup. Without a matching small model or configured backup, Ghost
+warns and skips the suggestion.
 
 When re-enabling with `/suggest`, generation starts without the debounce for the
 current idle session if it has conversation text. Loading the plugin or switching
 sessions does not itself generate a suggestion.
+
+### Model fallback
+
+To enable fallback, add an ordered list to the plugin's `options`. Replace
+these illustrative IDs with models available to you:
+
+```json
+{
+  "model": "provider-a/small",
+  "fallbackModels": ["provider-b/fast", "provider-c/light"]
+}
+```
+
+The usual primary selection still applies, including `/suggest model`. If no
+default resolves, Ghost starts with the first backup. Each attempted provider
+receives the same recent transcript and may charge for the request. Ghost tries
+each distinct provider/model once, in order, with up to 5 seconds per attempt
+and 15 seconds total after primary resolution. Empty replies, `NONE`, echoes,
+content filters, invalid requests and unrecognized errors stop the chain.
+
+Ghost skips a failing model in the same location for 15 minutes after quota
+exhaustion, 1 minute after rate limiting, 10 minutes after access, missing or
+unsupported model errors, and 30 seconds after an outage or timeout. A provider
+retry delay takes precedence for quota and rate limits. The next eligible turn
+after expiry tries the preferred model again. Changing `/suggest model`,
+re-enabling suggestions or unloading clears these in-memory cooldowns.
+`/suggest log` shows skipped models, reasons and the model that responded.
 
 ## How it works
 
@@ -254,7 +281,8 @@ section also reports focus, keymap mode and the placeholder colour. With
 - **Key fallthrough.** Without an eligible ghost, Tab/Right fall through to
   the host. OpenCode V2's default agent-cycle shortcut is Shift+Tab.
 - **Cost.** One generation per debounced completion in the visible, idle session,
-  plus up to four retries on model errors. Re-enabling can make an additional call. Point `model` at a cheap
+  plus up to four retries on model errors or the configured backup attempts.
+  Re-enabling can make an additional call. Point `model` at a cheap
   or free model.
 - **Provider compatibility.** Stateless generation support depends on the
   provider, model and authentication method; normal session generation support
@@ -266,8 +294,10 @@ section also reports focus, keymap mode and the placeholder colour. With
 - Model resolution uses the session's location and a location-scoped catalog
   cache. Default-model resolution also reads effective agents. The stateless
   endpoint has no location argument; project-only models may fail server-global
-  resolution. Failures never retry through another provider or a session, and
-  `/suggest log` keeps the server's message.
+  resolution. Only explicit fallback models can receive a retry.
+
+With `fallbackModels` omitted or empty:
+
 - A starting server can report a valid model as missing while its catalog loads,
   so "not found" and "unavailable" errors retry the same model with backoff (1s,
   2s, 4s, 8s). Ghost then reads a fresh catalog: if it lacks the model, the

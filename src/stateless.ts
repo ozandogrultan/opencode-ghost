@@ -61,6 +61,11 @@ export type GenerateOptions = {
   missing?: MissingModels
 }
 
+export function generateOnce(client: GenerateClient, prompt: string, model: SuggestionModel, signal: AbortSignal) {
+  const input = { prompt, model: { id: model.modelID, providerID: model.providerID, ...(model.variant ? { variant: model.variant } : {}) } }
+  return client.generate.text(input, { signal })
+}
+
 export async function generateSuggestion(
   client: GenerateClient,
   prompt: string,
@@ -71,11 +76,10 @@ export async function generateSuggestion(
   const stopped = () => signal.aborted || !allowed()
   try {
     if (stopped() || !model) return undefined
-    const input = { prompt, model: { id: model.modelID, providerID: model.providerID, ...(model.variant ? { variant: model.variant } : {}) } }
     const lookup = async () => listed ? await listed(model, signal).catch(() => undefined) : undefined
     for (let attempt = 0; ; attempt++) {
       try {
-        const { text } = await client.generate.text(input, { signal })
+        const { text } = await generateOnce(client, prompt, model, signal)
         missing?.delete(model)
         return text
       } catch (error) {

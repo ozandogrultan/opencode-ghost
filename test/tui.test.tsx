@@ -173,6 +173,52 @@ function boot(width = 100, height = 40, ghost = plugin, options: Record<string, 
   return { ...harness, unloadPlugin: () => cleanup?.(), unload: () => { harness.closeDialog(); cleanup?.(); disposeRoot() } }
 }
 
+test("quota failure switches providers quietly, logs the switch and skips the primary next turn", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["stub/suggest", " backup/fast ", "backup/fast"] })
+  const calls: string[] = []
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      const { model } = args[0] as { model: { providerID: string; id: string } }
+      calls.push(model.providerID + "/" + model.id)
+      if (model.providerID === "stub") throw { status: 429, error: { code: "insufficient_quota" } }
+      return { text: "run the new test suite" }
+    }
+    for (const id of ["quota-1", "quota-2"]) {
+      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      await tick(40)
+    }
+    expect(calls).toEqual(["stub/suggest", "backup/fast", "backup/fast"])
+    expect(harness.toasts).toHaveLength(0)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("ok backup/fast")
+    expect(harness.lastAlert()?.message).toContain("stub/suggest: quota")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("no default uses the configured backup; exhaustion emits one warning", async () => {
+  const harness = boot(100, 40, plugin, { model: undefined, fallbackModels: ["backup/fast", "backup/fast"] })
+  try {
+    harness.clientState.modelList = async () => ({ data: [] })
+    let calls = 0
+    harness.clientState.generateText = async () => {
+      calls++
+      throw { _tag: "ProviderRequestError", reason: "authentication" }
+    }
+    for (const id of ["missing-1", "missing-2"]) {
+      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      await tick(40)
+    }
+    expect(calls).toBe(1)
+    expect(harness.toasts).toHaveLength(1)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("backup/fast: access denied")
+  } finally {
+    harness.unload()
+  }
+})
+
 test("a succeeded turn produces a suggestion via the stubbed generation client", async () => {
   const harness = boot()
   try {
