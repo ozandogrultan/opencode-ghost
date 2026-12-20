@@ -7,7 +7,7 @@ import { composerAction, composerBlocker, isEmptyComposer, keyName, locateCompos
 import { createDiagnostics, errorDetail, formatDiagnostic, formatDiagnostics, modelLabel, type DiagnosticEntry, type StageTimings } from "./diagnostics"
 import { createLifecycle } from "./lifecycle"
 import { acceptCommand, acceptShortcuts, ghostBaseLayer, ghostSuggestLayer } from "./keymap"
-import { invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
+import { invalidDisabledPaths, invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
 import { createInlinePlaceholder, dimPlaceholderColor } from "./placeholder"
 import { SuggestionModelError } from "./errors"
 import { createFallbacks } from "./fallback"
@@ -55,6 +55,14 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         variant: "warning",
       })
     }
+    const invalidPaths = invalidDisabledPaths(context.options)
+    if (invalidPaths.length > 0) {
+      context.ui.toast.show({
+        title: "Ghost",
+        message: `Invalid disabledPaths ignored: ${invalidPaths.join(", ")}`,
+        variant: "warning",
+      })
+    }
 
     const [state, updateState] = context.storage.store("state", {
       initial: { enabled: opts.enabled, model: undefined as string | undefined, debug: false },
@@ -80,12 +88,15 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     let disposed = false
     let syncWarned = false
     let doctorController: AbortController | undefined
+    const abortDoctor = () => {
+      doctorController?.abort()
+      doctorController = undefined
+    }
     const composers = new Map<string, { marker: BoxRenderable; normal: () => boolean }>()
 
-    const locationFor = (sessionID: string) => {
-      const session = context.data.session.get(sessionID)
-      return session?.location ?? context.location ?? context.data.location.default()
-    }
+    const sessionLocation = (sessionID: string) => context.data.session.get(sessionID)?.location
+    const locationFor = (sessionID: string) =>
+      sessionLocation(sessionID) ?? context.location ?? context.data.location.default()
 
     const isCurrentSession = (sessionID: string) => {
       const route = context.ui.router.current()
@@ -93,7 +104,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     }
 
     const isDisabledSession = (sessionID: string) =>
-      opts.disabledPaths.length > 0 && isDisabledDirectory(locationFor(sessionID)?.directory, opts.disabledPaths)
+      opts.disabledPaths.length > 0 && isDisabledDirectory(sessionLocation(sessionID)?.directory, opts.disabledPaths)
 
     const canGenerate = (sessionID: string) =>
       !disposed && state.enabled && !isDisabledSession(sessionID) && isCurrentSession(sessionID) && context.data.session.status(sessionID) === "idle"
@@ -177,8 +188,8 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         skips.push(...result.skips)
         failure = result.failure
         model = result.model ?? primary
-        if (failure) warnGeneration(failure)
         if (signal.aborted) return
+        if (failure) warnGeneration(failure)
         const label = model ? modelLabel(model) : undefined
         const raw = result.raw
         if (failure) {
@@ -233,7 +244,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const lifecycle = createLifecycle(opts.idleDelayMs, canGenerate, generate, () => {
       inline.clear()
       setSuggestion(undefined)
-    }, (sessionID) => !disposed && state.enabled && !isDisabledSession(sessionID) && isCurrentSession(sessionID))
+    }, (sessionID) => !disposed && state.enabled && !isDisabledSession(sessionID) && isCurrentSession(sessionID), (error, sessionID) => {
+      warnGeneration(error)
+      note({ sessionID, outcome: "error", detail: errorDetail(error) })
+    })
     const cancelSuggestion = lifecycle.cancel
 
     const offSucceeded = context.data.on("session.execution.succeeded", (event) => {
@@ -251,6 +265,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
 
     const displayLog = createDiagnostics()
     let lastDisplay: string | undefined
+    let frameError: string | undefined
 
     const inspect = (current: Suggestion) => {
       const entry = composers.get(current.sessionID)
@@ -309,7 +324,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       createEffect(on(() => {
         const route = context.ui.router.current()
         return route.type === "session" ? route.sessionID : route.type
-      }, cancelSuggestion, { defer: true }))
+      }, () => {
+        abortDoctor()
+        cancelSuggestion()
+      }, { defer: true }))
       createEffect(() => {
         const route = context.ui.router.current()
         if (!state.enabled || (route.type === "session" && context.data.session.status(route.sessionID) !== "idle")) cancelSuggestion()
@@ -320,8 +338,13 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const beforeRender = async () => {
       try {
         syncInline()
-      } catch {
+        frameError = undefined
+      } catch (error) {
         // A transiently detached host tree must not reject the render loop; the next frame retries.
+        const detail = errorDetail(error)
+        if (disposed || detail === frameError) return
+        frameError = detail
+        note({ sessionID: "frame", outcome: "error", detail: `display sync: ${detail}` })
       }
     }
     context.renderer.setFrameCallback(beforeRender)
@@ -451,6 +474,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const suggestLayer = () => ghostSuggestLayer(state.enabled, async (input) => {
       const command = parseSuggestCommand(input)
       if (command.type === "model") {
+        abortDoctor()
         cancelSuggestion()
         lifecycle.resetWarning()
         catalog.clear()
@@ -472,7 +496,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       }
       if (command.type === "doctor") {
         cancelSuggestion()
-        doctorController?.abort()
+        abortDoctor()
         const controller = new AbortController()
         doctorController = controller
         context.ui.toast.show({ title: "Ghost", message: "Checking suggestion models..." })
@@ -488,7 +512,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         return
       }
       if (command.type === "reset") {
-        doctorController?.abort()
+        abortDoctor()
         cancelSuggestion()
         catalog.clear()
         missingModels.clear()
@@ -524,6 +548,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         context.ui.toast.show({ message: "Use /suggest, /suggest model provider/model, /suggest model clear, /suggest debug [on|off], /suggest log, /suggest doctor, or /suggest reset", variant: "warning" })
         return
       }
+      abortDoctor()
       cancelSuggestion()
       let next = false
       await updateState((draft) => {
@@ -540,7 +565,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       missingModels.clear()
       fallbacks.clear()
       const route = context.ui.router.current()
-      if (route.type === "session") void lifecycle.run(route.sessionID).catch(() => {})
+      if (route.type === "session") void lifecycle.run(route.sessionID)
       })
     context.keymap.layer(acceptLayer)
     context.keymap.layer(suggestLayer)
@@ -569,8 +594,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
 
     return () => {
       disposed = true
-      doctorController?.abort()
-      doctorController = undefined
+      abortDoctor()
       lifecycle.dispose()
       context.renderer.removeFrameCallback(beforeRender)
       disposeRouteWatcher()

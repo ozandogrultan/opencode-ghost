@@ -233,8 +233,12 @@ probes.
 
 Use `disabledPaths` to stop all requests in sensitive directories:
 `"disabledPaths": ["~/work/private"]`. Matching directories and their
-descendants skip generation and suppress retained suggestions; sibling paths
-with the same prefix are unaffected.
+descendants skip generation, accepted suggestions and `/suggest doctor`;
+sibling paths with the same prefix are unaffected. Paths are canonicalized
+through symlinks, compared case-insensitively on macOS and Windows, and an
+unresolved session location fails closed while the list is non-empty. Relative
+entries resolve from OpenCode's working directory when the plugin loads, so
+prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
 
 ## How it works
 

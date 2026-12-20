@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { DEFAULT_SYSTEM, invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions } from "../src/options"
+import { DEFAULT_SYSTEM, invalidDisabledPaths, invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions } from "../src/options"
 
 describe("resolveOptions", () => {
   test("booleans reject truthy and falsy nonboolean values", () => {
@@ -56,6 +56,9 @@ describe("resolveOptions", () => {
     expect(invalidFallbackModels({ fallbackModels: ["a/b"] })).toEqual([])
     expect(invalidFallbackModels({ fallbackModels: "a/b" })).toEqual(["expected an array"])
     expect(invalidFallbackModels({ fallbackModels: ["", null, "4", "bad", "c/d"] })).toEqual(["fallbackModels[0]", "null", "4", "bad"])
+    expect(invalidDisabledPaths(undefined)).toEqual([])
+    expect(invalidDisabledPaths({ disabledPaths: "/project" })).toEqual(["expected an array"])
+    expect(invalidDisabledPaths({ disabledPaths: [" ", 4, "/project"] })).toEqual(["disabledPaths[0]", "4"])
   })
 
   test("rejects invalid values", () => {

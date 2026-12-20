@@ -48,11 +48,11 @@ function makeContext(width: number, height: number) {
   const toasts: { message: string; variant?: string }[] = []
   const commands = new Map<string, { enabled?: boolean | (() => boolean); run: (input?: string) => unknown }>()
   const layers: { target?: unknown }[] = []
-  const sessions = new Map<string, { status: "idle" | "running"; messages: { type: string; text: string }[] }>([
-    ["session-a", { status: "idle", messages: [{ type: "user", text: "please add a test" }] }],
-    ["session-b", { status: "idle", messages: [{ type: "user", text: "please add a test" }] }],
-  ])
   const location = { directory: "/project" }
+  const sessions = new Map<string, { status: "idle" | "running"; messages: { type: string; text: string }[]; location?: { directory: string } }>([
+    ["session-a", { status: "idle", messages: [{ type: "user", text: "please add a test" }], location }],
+    ["session-b", { status: "idle", messages: [{ type: "user", text: "please add a test" }], location }],
+  ])
   let frameCallback: ((delta: number) => Promise<void>) | undefined
   let frameCallbackRemoved = false
   const slotClaims: unknown[] = []
@@ -73,7 +73,7 @@ function makeContext(width: number, height: number) {
       },
       session: {
         status: (sessionID: string) => sessions.get(sessionID)?.status ?? "idle",
-        get: () => undefined,
+        get: (sessionID: string) => sessions.get(sessionID),
         message: {
           sync: async () => {},
           list: (sessionID: string) => sessions.get(sessionID)?.messages ?? [],
@@ -172,6 +172,15 @@ function boot(width = 100, height = 40, ghost = plugin, options: Record<string, 
   })
   return { ...harness, unloadPlugin: () => cleanup?.(), unload: () => { harness.closeDialog(); cleanup?.(); disposeRoot() } }
 }
+
+test("invalid disabledPaths are reported", () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: [" ", 4] })
+  try {
+    expect(harness.toasts.map((toast) => toast.message)).toEqual(["Invalid disabledPaths ignored: disabledPaths[0], 4"])
+  } finally {
+    harness.unload()
+  }
+})
 
 test("invalid fallbackModels are reported without preventing suggestions", async () => {
   const harness = boot(100, 40, plugin, { fallbackModels: ["bad", "stub/suggest", "backup/fast"] })
@@ -290,6 +299,94 @@ test("disabledPaths block suggestions for that directory", async () => {
     expect(calls).toBe(0)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("No generation attempts recorded yet.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("disabledPaths use the session location, allow siblings and block doctor/acceptance", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project/secret"] })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "run the new test suite" }
+    }
+    harness.sessions.get("session-a")!.location = { directory: "/project/secret-copy" }
+    harness.emit("session.execution.succeeded", { id: "sibling-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toBe(1)
+    harness.sessions.get("session-a")!.location = { directory: "/project/secret/sub" }
+    const accept = harness.commands.get("ghost.accept.tab")!.enabled as () => boolean
+    expect(accept()).toBe(false)
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(1)
+    expect(harness.lastAlert()?.message).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("disabledPaths fail closed when the session location is unknown", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project"] })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "should not run" }
+    }
+    harness.sessions.get("session-a")!.location = undefined
+    harness.emit("session.execution.succeeded", { id: "unknown-location-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toBe(0)
+    await harness.dispatchSuggest("doctor")
+    expect(harness.lastAlert()?.message).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("frame synchronization errors are recorded instead of becoming unhandled", async () => {
+  const harness = boot(100, 40)
+  try {
+    harness.emit("session.execution.succeeded", { id: "frame-error-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    const router = harness.context.ui.router as unknown as { current: () => Route }
+    const original = router.current
+    let fail = true
+    router.current = () => {
+      if (fail) {
+        fail = false
+        throw new Error("bad renderer tree")
+      }
+      return original()
+    }
+    await harness.frame.callback!(0)
+    router.current = original
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("display sync: bad renderer tree")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest reset aborts an in-flight doctor check", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  let signal: AbortSignal | undefined
+  let finish: ((value: { text: string }) => void) | undefined
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      signal = (args[1] as { signal?: AbortSignal } | undefined)?.signal
+      return new Promise<{ text: string }>((resolve) => { finish = resolve })
+    }
+    const check = harness.dispatchSuggest("doctor")
+    for (let index = 0; index < 20 && !signal; index++) await tick(5)
+    expect(signal).toBeDefined()
+    await harness.dispatchSuggest("reset")
+    expect(signal?.aborted).toBe(true)
+    finish?.({ text: "OK" })
+    await check
+    expect(harness.lastAlert()).toBeUndefined()
   } finally {
     harness.unload()
   }

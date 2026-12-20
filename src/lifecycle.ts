@@ -1,4 +1,11 @@
-export function createLifecycle(delay: number, allowed: (sessionID: string) => boolean, generate: (sessionID: string, signal: AbortSignal) => Promise<void>, clear: () => void, observed: (sessionID: string) => boolean = allowed) {
+export function createLifecycle(
+  delay: number,
+  allowed: (sessionID: string) => boolean,
+  generate: (sessionID: string, signal: AbortSignal) => Promise<void>,
+  clear: () => void,
+  observed: (sessionID: string) => boolean = allowed,
+  onError?: (error: unknown, sessionID: string) => void,
+) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let controller: AbortController | undefined
   let disposed = false
@@ -18,6 +25,8 @@ export function createLifecycle(delay: number, allowed: (sessionID: string) => b
     controller = current
     try {
       await generate(sessionID, current.signal)
+    } catch (error) {
+      onError?.(error, sessionID)
     } finally {
       if (controller === current) controller = undefined
     }
@@ -31,7 +40,7 @@ export function createLifecycle(delay: number, allowed: (sessionID: string) => b
       completed.add(id)
       if (completed.size > COMPLETION_HISTORY_LIMIT) completed.delete(completed.values().next().value!)
       cancel()
-      timer = setTimeout(() => { timer = undefined; void run(sessionID).catch(() => {}) }, delay)
+      timer = setTimeout(() => { timer = undefined; void run(sessionID) }, delay)
     },
     active: () => timer !== undefined || controller !== undefined,
     resetWarning() { warned = false },

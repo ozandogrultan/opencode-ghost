@@ -60,7 +60,9 @@ bash scripts/changelog.sh check
   Route both fallback modes through `src/pipeline.ts`.
 - **Directory pauses are hard boundaries.** `disabledPaths` blocks generation,
   accepted suggestions and `/suggest doctor` for matching directories and their
-  descendants, without matching sibling prefix paths.
+  descendants, without matching sibling prefix paths. Check the session's own
+  location, fail closed when it is unknown, canonicalize symlinks and report
+  invalid entries.
 - **Diagnostics stay bounded.** Retain at most 20 generation outcomes and 20
   display changes in memory, with error details capped at 300 characters.
   `/suggest log` shows fallback order, active cooldowns and both histories in a

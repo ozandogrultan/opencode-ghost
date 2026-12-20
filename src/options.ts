@@ -1,6 +1,6 @@
 import { parseModel, type SuggestionModel } from "./text"
 import { canonicalKey, isValidKey } from "./composer"
-import { normalizeDisabledPaths } from "./paths"
+import { parseDisabledPaths } from "./paths"
 
 export type GhostOptions = {
   enabled?: boolean
@@ -95,6 +95,10 @@ export function invalidFallbackModels(options: Readonly<Record<string, unknown>>
   return parseFallbackModels((options as GhostOptions | undefined)?.fallbackModels).invalid
 }
 
+export function invalidDisabledPaths(options: Readonly<Record<string, unknown>> | undefined): string[] {
+  return parseDisabledPaths((options as GhostOptions | undefined)?.disabledPaths).invalid
+}
+
 export function resolveOptions(options: Readonly<Record<string, unknown>> | undefined): ResolvedOptions {
   const input = (options ?? {}) as GhostOptions
   const maxChars = input.maxChars
@@ -107,7 +111,7 @@ export function resolveOptions(options: Readonly<Record<string, unknown>> | unde
     enabled: typeof input.enabled === "boolean" ? input.enabled : DEFAULTS.enabled,
     model: typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined,
     fallbackModels: parseFallbackModels(input.fallbackModels).models,
-    disabledPaths: normalizeDisabledPaths(input.disabledPaths),
+    disabledPaths: parseDisabledPaths(input.disabledPaths).paths,
     acceptKeys: acceptKeys.length > 0 ? acceptKeys : [...DEFAULTS.acceptKeys],
     maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULTS.maxChars,
     idleDelayMs:
