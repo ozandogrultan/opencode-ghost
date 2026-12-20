@@ -29,11 +29,13 @@ export type Catalog = {
 }
 
 export const CATALOG_TTL_MS = 5 * 60_000
+export const CATALOG_CACHE_LIMIT = 32
 
 export function createCatalog(
   client: Pick<SmallModelClient, "model">,
   ttlMs: number = CATALOG_TTL_MS,
   now: () => number = Date.now,
+  limit: number = CATALOG_CACHE_LIMIT,
 ): Catalog {
   const entries = new Map<string, { at: number; models: readonly ModelInfo[] }>()
   return {
@@ -43,7 +45,13 @@ export function createCatalog(
       if (hit && !fresh && now() - hit.at < ttlMs) return { models: hit.models, cached: true }
       const result = await client.model.list({ location }, { signal })
       // An empty list usually means the server is still loading; caching it would hide models for the TTL.
-      if (result.data.length > 0) entries.set(key, { at: now(), models: result.data })
+      if (result.data.length > 0) {
+        entries.delete(key)
+        entries.set(key, { at: now(), models: result.data })
+        if (entries.size > limit) entries.delete(entries.keys().next().value!)
+      } else if (fresh) {
+        entries.delete(key)
+      }
       return { models: result.data, cached: false }
     },
     clear: () => entries.clear(),

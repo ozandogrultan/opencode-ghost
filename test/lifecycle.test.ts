@@ -124,6 +124,25 @@ test("input interruption aborts active and pending work without clearing a retai
   expect(clears).toBe(3)
 })
 
+test("a rejected generate is reported and does not prevent later scheduled runs", async () => {
+  let calls = 0
+  const errors: string[] = []
+  const lifecycle = createLifecycle(0, () => true, async () => {
+    calls++
+    if (calls === 1) throw new Error("unexpected failure")
+  }, () => {}, undefined, (error, id) => errors.push(`${id}:${(error as Error).message}`))
+  try {
+    lifecycle.succeeded("first", "session")
+    await Bun.sleep(10)
+    lifecycle.succeeded("second", "session")
+    await Bun.sleep(10)
+    expect(calls).toBe(2)
+    expect(errors).toEqual(["session:unexpected failure"])
+  } finally {
+    lifecycle.dispose()
+  }
+})
+
 test("warning is shown only once per load and never after unload", () => {
   let warnings = 0
   const lifecycle = createLifecycle(0, () => true, async () => {}, () => {})

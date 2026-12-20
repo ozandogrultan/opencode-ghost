@@ -1,27 +1,35 @@
 import { fallbackReason } from "./errors"
+import { withTimeout } from "./stateless"
 import type { SuggestionModel } from "./text"
 
 type Attempt = (candidate: SuggestionModel, signal: AbortSignal) => Promise<string | undefined>
+type Cooldown = { readonly until: number; readonly location: string; readonly model: SuggestionModel }
+export type CooldownStatus = { readonly model: SuggestionModel; readonly remainingMs: number }
 
-async function timedAttempt(run: Attempt, model: SuggestionModel, parent: AbortSignal, ms: number) {
-  const controller = new AbortController()
-  const signal = AbortSignal.any([parent, controller.signal])
-  const timer = setTimeout(() => controller.abort(new Error("Generation timed out")), ms)
-  try {
-    // A client that ignores cancellation must not hold up the next candidate.
-    const cancelled = new Promise<never>((_, reject) => {
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
-    })
-    return await Promise.race([run(model, signal), cancelled])
-  } finally {
-    clearTimeout(timer)
-  }
-}
+const locationKey = (location: unknown) => JSON.stringify(location) ?? "undefined"
+const keyOf = (location: unknown, model: SuggestionModel) =>
+  JSON.stringify([locationKey(location), model.providerID, model.modelID])
 
 export function createFallbacks(now = Date.now, attemptMs = 5000, budgetMs = 15000) {
-  const cooldowns = new Map<string, number>()
+  const cooldowns = new Map<string, Cooldown>()
   return {
     clear: () => cooldowns.clear(),
+    resetModel(location: unknown, model: SuggestionModel) {
+      cooldowns.delete(keyOf(location, model))
+    },
+    snapshot(location: unknown, at = now()): CooldownStatus[] {
+      const scope = locationKey(location)
+      const statuses: CooldownStatus[] = []
+      for (const [key, entry] of cooldowns) {
+        if (entry.until <= at) {
+          cooldowns.delete(key)
+          continue
+        }
+        if (entry.location !== scope) continue
+        statuses.push({ model: entry.model, remainingMs: entry.until - at })
+      }
+      return statuses
+    },
     async generate(
       location: unknown,
       candidates: readonly SuggestionModel[],
@@ -34,10 +42,11 @@ export function createFallbacks(now = Date.now, attemptMs = 5000, budgetMs = 150
       const seen = new Set<string>()
       for (const model of candidates) {
         if (signal.aborted || !allowed()) return
-        const key = JSON.stringify([location, model.providerID, model.modelID])
+        const key = keyOf(location, model)
         if (seen.has(key)) continue
         seen.add(key)
-        if ((cooldowns.get(key) ?? 0) > now()) {
+        const cooling = cooldowns.get(key)
+        if (cooling && cooling.until > now()) {
           skipped(model, "cooldown")
           continue
         }
@@ -45,12 +54,13 @@ export function createFallbacks(now = Date.now, attemptMs = 5000, budgetMs = 150
         const remaining = deadline - now()
         if (remaining <= 0) break
         try {
-          return await timedAttempt(run, model, signal, Math.min(remaining, attemptMs))
+          return await withTimeout((attemptSignal) => run(model, attemptSignal), signal, Math.min(remaining, attemptMs))
         } catch (error) {
           if (signal.aborted || !allowed()) return
           const failure = fallbackReason(error, now())
           if (!failure) throw error
-          cooldowns.set(key, now() + failure.ms)
+          cooldowns.delete(key)
+          cooldowns.set(key, { until: now() + failure.ms, location: locationKey(location), model })
           if (cooldowns.size > 64) cooldowns.delete(cooldowns.keys().next().value!)
           skipped(model, failure.reason)
         }

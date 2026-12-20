@@ -40,7 +40,8 @@ and restart opencode ([details](#install)).
   preview. Emptying the composer restores the same suggestion without another
   API call; focus changes also reuse it. Navigation keys leave it intact.
 - **`/suggest` controls it.** Toggle suggestions, set a runtime model override,
-  or inspect live state and diagnostics; settings persist via the plugin's storage.
+  run a minimal model check, reset retry state, or inspect live state and
+  diagnostics; settings persist via the plugin's storage.
 
 ## Ghost or Quill?
 
@@ -143,6 +144,7 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 | `enabled`        | `boolean`  | `true`              | Initial state; `/suggest` toggles it at runtime (persisted).  |
 | `model`          | `string`   | OpenCode small default | Explicit `provider/model` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
 | `fallbackModels` | `string[]` | `[]` | Ordered backup `provider/model` IDs. Only list providers you trust with the recent conversation. |
+| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...`. |
 | `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
@@ -163,9 +165,16 @@ still enforces `maxChars` when normalizing the displayed suggestion.
 - `/suggest debug` — toggle debug mode (persisted). While on, each non-aborted
   generation outcome and each display change shows a toast.
 - `/suggest debug on` / `/suggest debug off` — set debug mode explicitly.
-- `/suggest log` — show live state, the last 20 display changes, and the last 20
-  generation attempts (outcome, model, total and stage latency, length and error
-  detail) in a dialog, regardless of debug mode.
+- `/suggest log` — show live state, configured fallback order and active
+  cooldowns, the last 20 display changes, and the last 20 generation attempts
+  (outcome, model, total and stage latency, length and bounded error detail) in
+  a dialog, regardless of debug mode.
+- `/suggest doctor` — send `Reply with OK.` once to the primary and each
+  configured fallback, reporting availability and latency. It sends no
+  conversation transcript, rejects disabled directories, and clears a model's
+  cooldown when the probe succeeds.
+- `/suggest reset` — clear in-memory cooldowns, missing-model memory and the
+  catalog cache without changing the configured model.
 
 Model precedence is the persisted `/suggest model` override, then the `model`
 option, then the effective title agent's model from OpenCode's public agent API.
@@ -216,8 +225,20 @@ exhaustion, 1 minute after rate limiting, 10 minutes after access, missing or
 unsupported model errors, and 30 seconds after an outage or timeout. A provider
 retry delay takes precedence for quota and rate limits. The next eligible turn
 after expiry tries the preferred model again. Changing `/suggest model`,
-re-enabling suggestions or unloading clears these in-memory cooldowns.
-`/suggest log` shows skipped models, reasons and the model that responded.
+`/suggest reset`, re-enabling suggestions or unloading clears these in-memory
+cooldowns. `/suggest log` shows fallback order, active cooldowns, skipped
+models, reasons and the model that responded. `/suggest doctor` probes each
+configured model with a minimal prompt and clears the cooldown for successful
+probes.
+
+Use `disabledPaths` to stop all requests in sensitive directories:
+`"disabledPaths": ["~/work/private"]`. Matching directories and their
+descendants skip generation, accepted suggestions and `/suggest doctor`;
+sibling paths with the same prefix are unaffected. Paths are canonicalized
+through symlinks, compared case-insensitively on macOS and Windows, and an
+unresolved session location fails closed while the list is non-empty. Relative
+entries resolve from OpenCode's working directory when the plugin loads, so
+prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
 
 ## How it works
 
@@ -252,7 +273,7 @@ be traced to an empty or `NONE` reply, an echo filter, or a provider
 error. Cancelled debounces and runs skipped for lack of conversation text or an
 ineligible session have no generation entry. `/suggest debug`
 toggles the same data as a toast on each recorded outcome (aborts
-are logged but not toasted). The history is not written to disk.
+are logged but not toasted). Error details are capped at 300 characters, and the history is not written to disk.
 
 When a generation is `ok` but nothing is visible, `/suggest log` also shows the
 live display state and a bounded history of display changes. Each `shown` or
@@ -282,8 +303,12 @@ section also reports focus, keymap mode and the placeholder colour. With
   the host. OpenCode V2's default agent-cycle shortcut is Shift+Tab.
 - **Cost.** One generation per debounced completion in the visible, idle session,
   plus up to four retries on model errors or the configured backup attempts.
-  Re-enabling can make an additional call. Point `model` at a cheap
-  or free model.
+  Re-enabling and `/suggest doctor` can make additional calls. Point `model`
+  at a cheap or free model.
+- **Privacy controls.** Each attempted fallback provider receives the recent
+  transcript. Disable suggestions globally with `/suggest`, or exclude sensitive
+  directories with `disabledPaths`. `/suggest doctor` sends only its fixed
+  `Reply with OK.` probe and no transcript.
 - **Provider compatibility.** Stateless generation support depends on the
   provider, model and authentication method; normal session generation support
   does not guarantee compatibility. Use `/suggest log` to inspect failures and

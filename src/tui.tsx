@@ -7,15 +7,25 @@ import { composerAction, composerBlocker, isEmptyComposer, keyName, locateCompos
 import { createDiagnostics, errorDetail, formatDiagnostic, formatDiagnostics, modelLabel, type DiagnosticEntry, type StageTimings } from "./diagnostics"
 import { createLifecycle } from "./lifecycle"
 import { acceptCommand, acceptShortcuts, ghostBaseLayer, ghostSuggestLayer } from "./keymap"
-import { parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
+import { invalidDisabledPaths, invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
 import { createInlinePlaceholder, dimPlaceholderColor } from "./placeholder"
 import { SuggestionModelError } from "./errors"
 import { createFallbacks } from "./fallback"
-import { createMissingModels, generateOnce, generateSuggestion } from "./stateless"
+import { isDisabledDirectory } from "./paths"
+import { runGenerationPipeline } from "./pipeline"
+import { createMissingModels, generateOnce, withTimeout } from "./stateless"
 import { catalogLists, createCatalog, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
 type Suggestion = { sessionID: string; text: string }
+
+const DOCTOR_PROMPT = "Reply with OK."
+const DOCTOR_TIMEOUT_MS = 5000
+
+function formatRemaining(ms: number): string {
+  const seconds = Math.max(1, Math.ceil(ms / 1000))
+  return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`
+}
 
 function lookupComposer(marker: Renderable | undefined): ComposerLookup<TextareaRenderable> {
   return locateComposerEditor(marker,
@@ -34,6 +44,22 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       context.ui.toast.show({
         title: "Ghost",
         message: `Unsupported options ignored: ${removed.join(", ")}`,
+        variant: "warning",
+      })
+    }
+    const invalidFallbacks = invalidFallbackModels(context.options)
+    if (invalidFallbacks.length > 0) {
+      context.ui.toast.show({
+        title: "Ghost",
+        message: `Invalid fallbackModels ignored: ${invalidFallbacks.join(", ")}`,
+        variant: "warning",
+      })
+    }
+    const invalidPaths = invalidDisabledPaths(context.options)
+    if (invalidPaths.length > 0) {
+      context.ui.toast.show({
+        title: "Ghost",
+        message: `Invalid disabledPaths ignored: ${invalidPaths.join(", ")}`,
         variant: "warning",
       })
     }
@@ -61,15 +87,27 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
 
     let disposed = false
     let syncWarned = false
+    let doctorController: AbortController | undefined
+    const abortDoctor = () => {
+      doctorController?.abort()
+      doctorController = undefined
+    }
     const composers = new Map<string, { marker: BoxRenderable; normal: () => boolean }>()
+
+    const sessionLocation = (sessionID: string) => context.data.session.get(sessionID)?.location
+    const locationFor = (sessionID: string) =>
+      sessionLocation(sessionID) ?? context.location ?? context.data.location.default()
 
     const isCurrentSession = (sessionID: string) => {
       const route = context.ui.router.current()
       return route.type === "session" && route.sessionID === sessionID
     }
 
+    const isDisabledSession = (sessionID: string) =>
+      opts.disabledPaths.length > 0 && isDisabledDirectory(sessionLocation(sessionID)?.directory, opts.disabledPaths)
+
     const canGenerate = (sessionID: string) =>
-      !disposed && state.enabled && isCurrentSession(sessionID) && context.data.session.status(sessionID) === "idle"
+      !disposed && state.enabled && !isDisabledSession(sessionID) && isCurrentSession(sessionID) && context.data.session.status(sessionID) === "idle"
 
     const warnGeneration = (error: unknown) => {
       lifecycle.warn(() => context.ui.toast.show({
@@ -113,7 +151,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         const transcript = buildTranscript(messages, opts.recentMessages)
         if (!transcript) return
         const session = context.data.session.get(sessionID)
-        const location = session?.location ?? context.location ?? context.data.location.default()
+        const location = locationFor(sessionID)
         const explicit = suggestionModel(state.model, opts.model)
         model = await measure("modelMs", () => explicit
           ? resolveExplicitModel(context.client, location, signal, explicit, catalog)
@@ -133,40 +171,37 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         const prompt = suggestionPrompt(opts.system, transcript, opts.maxChars)
         const primary = model
         if (!primary) skips.push("no default model")
-        const raw = await measure("generationMs", () => opts.fallbackModels.length ? fallbacks.generate(
-          location, primary ? [primary, ...opts.fallbackModels] : opts.fallbackModels,
-          signal, () => canGenerate(sessionID),
-          async (candidate, current) => {
-            const resolved = candidate === primary ? primary : await resolveExplicitModel(context.client, location, current, candidate, catalog)
-            if (!resolved || current.aborted || !canGenerate(sessionID)) return
-            model = resolved
-            return (await generateOnce(context.client, prompt, resolved, current)).text
-          },
-          (candidate, reason) => { if (skips.length < 10) skips.push(modelLabel(candidate) + ": " + reason) },
-        ) : generateSuggestion(
-          context.client,
+        const result = await measure("generationMs", () => runGenerationPipeline({
+          client: context.client,
           prompt,
-          model,
+          primary,
+          fallbacks,
+          fallbackModels: opts.fallbackModels,
+          location,
           signal,
-          {
-            onError: (error) => { failure = error; warnGeneration(error) },
-            allowed: () => canGenerate(sessionID),
-            retryDelays,
-            listed: (selected, current) => catalogLists(catalog, location, selected, current),
-            missing: missingModels.at(location),
-          },
-        ))
-        if (signal.aborted || !model) return
-        const label = modelLabel(model)
+          allowed: () => canGenerate(sessionID),
+          resolveCandidate: (candidate, current) => resolveExplicitModel(context.client, location, current, candidate, catalog),
+          retryDelays,
+          listed: (selected, current) => catalogLists(catalog, location, selected, current),
+          missing: missingModels.at(location),
+        }))
+        skips.push(...result.skips)
+        failure = result.failure
+        model = result.model ?? primary
+        if (signal.aborted) return
+        if (failure) warnGeneration(failure)
+        const label = model ? modelLabel(model) : undefined
+        const raw = result.raw
         if (failure) {
           const modelError = failure instanceof SuggestionModelError ? failure : undefined
           noteGeneration({
             outcome: modelError && modelError.kind !== "unavailable" ? "unavailable" : "error",
-            model: label,
+            ...(label ? { model: label } : {}),
             detail: errorDetail(modelError ? modelError.cause : failure),
           })
           return
         }
+        if (!model) return
         if (!canGenerate(sessionID)) {
           cancelSuggestion()
           return
@@ -209,7 +244,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const lifecycle = createLifecycle(opts.idleDelayMs, canGenerate, generate, () => {
       inline.clear()
       setSuggestion(undefined)
-    }, (sessionID) => !disposed && state.enabled && isCurrentSession(sessionID))
+    }, (sessionID) => !disposed && state.enabled && !isDisabledSession(sessionID) && isCurrentSession(sessionID), (error, sessionID) => {
+      warnGeneration(error)
+      note({ sessionID, outcome: "error", detail: errorDetail(error) })
+    })
     const cancelSuggestion = lifecycle.cancel
 
     const offSucceeded = context.data.on("session.execution.succeeded", (event) => {
@@ -227,6 +265,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
 
     const displayLog = createDiagnostics()
     let lastDisplay: string | undefined
+    let frameError: string | undefined
 
     const inspect = (current: Suggestion) => {
       const entry = composers.get(current.sessionID)
@@ -285,7 +324,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       createEffect(on(() => {
         const route = context.ui.router.current()
         return route.type === "session" ? route.sessionID : route.type
-      }, cancelSuggestion, { defer: true }))
+      }, () => {
+        abortDoctor()
+        cancelSuggestion()
+      }, { defer: true }))
       createEffect(() => {
         const route = context.ui.router.current()
         if (!state.enabled || (route.type === "session" && context.data.session.status(route.sessionID) !== "idle")) cancelSuggestion()
@@ -293,7 +335,18 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       createEffect(syncInline)
       return dispose
     })
-    const beforeRender = async () => { syncInline() }
+    const beforeRender = async () => {
+      try {
+        syncInline()
+        frameError = undefined
+      } catch (error) {
+        // A transiently detached host tree must not reject the render loop; the next frame retries.
+        const detail = errorDetail(error)
+        if (disposed || detail === frameError) return
+        frameError = detail
+        note({ sessionID: "frame", outcome: "error", detail: `display sync: ${detail}` })
+      }
+    }
     context.renderer.setFrameCallback(beforeRender)
 
     const act = (sessionID: string) => {
@@ -339,6 +392,79 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       return inline.visible(getComposer(sessionID).editor, current.text) && isComposerEmpty(sessionID)
     }
 
+    const showTextDialog = (title: string, message: string) => {
+      context.ui.dialog.set({ size: "large", centered: true })
+      context.ui.dialog.show(() => {
+        const dimensions = useTerminalDimensions()
+        return (
+          <box id="ghost-diagnostics" width="100%" paddingX={2} paddingY={1} gap={1}>
+            <box flexDirection="row" justifyContent="space-between" flexShrink={0}>
+              <text fg={context.theme.text.base}><b>{title}</b></text>
+              <text fg={context.theme.text.muted}>esc</text>
+            </box>
+            <scrollbox id="ghost-diagnostics-scroll" height={Math.max(1, Math.min(28, dimensions().height - 8))} flexShrink={0} focused scrollX={false} scrollY>
+              <text id="ghost-diagnostics-body" fg={context.theme.text.base} wrapMode="word" content={message} />
+            </scrollbox>
+          </box>
+        )
+      })
+    }
+
+    const checkModels = async (signal: AbortSignal): Promise<string[]> => {
+      const route = context.ui.router.current()
+      if (route.type !== "session") return ["Open a session before running /suggest doctor."]
+      const sessionID = route.sessionID
+      if (isDisabledSession(sessionID)) return ["Suggestions are disabled for this directory."]
+      let explicit: SuggestionModel | undefined
+      try {
+        explicit = suggestionModel(state.model, opts.model)
+      } catch (error) {
+        return [`primary: ${errorDetail(error)}`]
+      }
+      const lines = ["Minimal check; no conversation transcript is sent."]
+      const location = locationFor(sessionID)
+      const seen = new Set<string>()
+      const candidates: { model: SuggestionModel; role: "primary" | "fallback" }[] = []
+      const add = (model: SuggestionModel, role: "primary" | "fallback") => {
+        const key = JSON.stringify([model.providerID, model.modelID])
+        if (seen.has(key)) return
+        seen.add(key)
+        candidates.push({ model, role })
+      }
+      try {
+        const primary = await withTimeout((current) => explicit
+          ? resolveExplicitModel(context.client, location, current, explicit, catalog)
+          : resolveSmallModel(context.client, location, current, context.data.session.get(sessionID), catalog), signal, DOCTOR_TIMEOUT_MS)
+        if (primary) add(primary, "primary")
+        else lines.push(explicit ? "primary: not available in the model catalog" : "primary: no default small model resolved")
+      } catch (error) {
+        if (signal.aborted) return []
+        lines.push(`primary: ${errorDetail(error)}`)
+      }
+      for (const candidate of opts.fallbackModels) add(candidate, "fallback")
+      for (const [index, candidate] of candidates.entries()) {
+        if (signal.aborted) return []
+        const started = Date.now()
+        try {
+          const result = await withTimeout(async (current) => {
+            const resolved = candidate.role === "primary"
+              ? candidate.model
+              : await resolveExplicitModel(context.client, location, current, candidate.model, catalog)
+            if (!resolved) throw new Error("model is not available in the catalog")
+            const { text } = await generateOnce(context.client, DOCTOR_PROMPT, resolved, current)
+            return { model: resolved, text }
+          }, signal, DOCTOR_TIMEOUT_MS)
+          fallbacks.resetModel(location, result.model)
+          const empty = !result.text?.trim()
+          lines.push(`${index + 1}. ${modelLabel(result.model)} (${candidate.role}): ok${empty ? " (empty response)" : ""} ${Date.now() - started}ms`)
+        } catch (error) {
+          if (signal.aborted) return []
+          lines.push(`${index + 1}. ${modelLabel(candidate.model)} (${candidate.role}): failed — ${errorDetail(error)}`)
+        }
+      }
+      return lines
+    }
+
     const acceptLayer = () => ghostBaseLayer(
       opts.acceptKeys.map((key) => acceptCommand(key, () => {
         const route = context.ui.router.current()
@@ -348,6 +474,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const suggestLayer = () => ghostSuggestLayer(state.enabled, async (input) => {
       const command = parseSuggestCommand(input)
       if (command.type === "model") {
+        abortDoctor()
         cancelSuggestion()
         lifecycle.resetWarning()
         catalog.clear()
@@ -367,12 +494,42 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         context.ui.toast.show({ message: `Ghost debug: ${next ? "on" : "off"}` })
         return
       }
+      if (command.type === "doctor") {
+        cancelSuggestion()
+        abortDoctor()
+        const controller = new AbortController()
+        doctorController = controller
+        context.ui.toast.show({ title: "Ghost", message: "Checking suggestion models..." })
+        let lines: string[]
+        try {
+          lines = await checkModels(controller.signal)
+        } catch (error) {
+          lines = [`Model check failed: ${errorDetail(error)}`]
+        }
+        if (controller.signal.aborted) return
+        if (doctorController === controller) doctorController = undefined
+        showTextDialog("Ghost — model check", lines.join("\n"))
+        return
+      }
+      if (command.type === "reset") {
+        abortDoctor()
+        cancelSuggestion()
+        catalog.clear()
+        missingModels.clear()
+        fallbacks.clear()
+        lifecycle.resetWarning()
+        context.ui.toast.show({ message: "Suggestion retry state reset" })
+        return
+      }
       if (command.type === "log") {
         const override = state.model ?? opts.model
-        const summary = `suggestions ${state.enabled ? "on" : "off"}, debug ${state.debug === true ? "on" : "off"}, model ${override ?? "OpenCode small default"}`
+        const route = context.ui.router.current()
+        const location = route.type === "session" ? locationFor(route.sessionID) : context.location ?? context.data.location.default()
+        const configured = opts.fallbackModels.length ? opts.fallbackModels.map(modelLabel).join(" -> ") : "none"
+        const cooling = fallbacks.snapshot(location).map(({ model, remainingMs }) => `${modelLabel(model)} ${formatRemaining(remainingMs)}`)
+        const summary = `suggestions ${state.enabled ? "on" : "off"}, debug ${state.debug === true ? "on" : "off"}, model ${override ?? "OpenCode small default"}\nfallbacks ${configured}${cooling.length ? `; cooling ${cooling.join(", ")}` : ""}`
         const current = suggestion()
         const color = ghostColor()
-        const route = context.ui.router.current()
         const entry = route.type === "session" ? composers.get(route.sessionID) : undefined
         const editor = lookupComposer(entry?.marker).editor
         const live = [
@@ -384,27 +541,14 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
           `color rgba(${[color.r, color.g, color.b, color.a].map((value) => value.toFixed(2)).join(", ")})`,
         ].join("\n")
         const message = `${summary}\n\nNow\n${live}\n\nDisplay changes\n${displayLog.list().length ? formatDiagnostics(displayLog.list()) : "None recorded yet."}\n\nGenerations\n${formatDiagnostics(diagnostics.list())}`
-        context.ui.dialog.set({ size: "large", centered: true })
-        context.ui.dialog.show(() => {
-          const dimensions = useTerminalDimensions()
-          return (
-            <box id="ghost-diagnostics" width="100%" paddingX={2} paddingY={1} gap={1}>
-              <box flexDirection="row" justifyContent="space-between" flexShrink={0}>
-                <text fg={context.theme.text.base}><b>Ghost — diagnostics</b></text>
-                <text fg={context.theme.text.muted}>esc</text>
-              </box>
-              <scrollbox id="ghost-diagnostics-scroll" height={Math.max(1, Math.min(28, dimensions().height - 8))} flexShrink={0} focused scrollX={false} scrollY>
-                <text id="ghost-diagnostics-body" fg={context.theme.text.base} wrapMode="word" content={message} />
-              </scrollbox>
-            </box>
-          )
-        })
+        showTextDialog("Ghost — diagnostics", message)
         return
       }
       if (command.type === "invalid") {
-        context.ui.toast.show({ message: "Use /suggest, /suggest model provider/model, /suggest model clear, /suggest debug [on|off], or /suggest log", variant: "warning" })
+        context.ui.toast.show({ message: "Use /suggest, /suggest model provider/model, /suggest model clear, /suggest debug [on|off], /suggest log, /suggest doctor, or /suggest reset", variant: "warning" })
         return
       }
+      abortDoctor()
       cancelSuggestion()
       let next = false
       await updateState((draft) => {
@@ -418,6 +562,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       }
       context.ui.toast.show({ message: "Prompt suggestions: on" })
       catalog.clear()
+      missingModels.clear()
       fallbacks.clear()
       const route = context.ui.router.current()
       if (route.type === "session") void lifecycle.run(route.sessionID)
@@ -449,6 +594,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
 
     return () => {
       disposed = true
+      abortDoctor()
       lifecycle.dispose()
       context.renderer.removeFrameCallback(beforeRender)
       disposeRouteWatcher()

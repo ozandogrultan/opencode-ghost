@@ -48,11 +48,11 @@ function makeContext(width: number, height: number) {
   const toasts: { message: string; variant?: string }[] = []
   const commands = new Map<string, { enabled?: boolean | (() => boolean); run: (input?: string) => unknown }>()
   const layers: { target?: unknown }[] = []
-  const sessions = new Map<string, { status: "idle" | "running"; messages: { type: string; text: string }[] }>([
-    ["session-a", { status: "idle", messages: [{ type: "user", text: "please add a test" }] }],
-    ["session-b", { status: "idle", messages: [{ type: "user", text: "please add a test" }] }],
-  ])
   const location = { directory: "/project" }
+  const sessions = new Map<string, { status: "idle" | "running"; messages: { type: string; text: string }[]; location?: { directory: string } }>([
+    ["session-a", { status: "idle", messages: [{ type: "user", text: "please add a test" }], location }],
+    ["session-b", { status: "idle", messages: [{ type: "user", text: "please add a test" }], location }],
+  ])
   let frameCallback: ((delta: number) => Promise<void>) | undefined
   let frameCallbackRemoved = false
   const slotClaims: unknown[] = []
@@ -73,7 +73,7 @@ function makeContext(width: number, height: number) {
       },
       session: {
         status: (sessionID: string) => sessions.get(sessionID)?.status ?? "idle",
-        get: () => undefined,
+        get: (sessionID: string) => sessions.get(sessionID),
         message: {
           sync: async () => {},
           list: (sessionID: string) => sessions.get(sessionID)?.messages ?? [],
@@ -173,6 +173,28 @@ function boot(width = 100, height = 40, ghost = plugin, options: Record<string, 
   return { ...harness, unloadPlugin: () => cleanup?.(), unload: () => { harness.closeDialog(); cleanup?.(); disposeRoot() } }
 }
 
+test("invalid disabledPaths are reported", () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: [" ", 4] })
+  try {
+    expect(harness.toasts.map((toast) => toast.message)).toEqual(["Invalid disabledPaths ignored: disabledPaths[0], 4"])
+  } finally {
+    harness.unload()
+  }
+})
+
+test("invalid fallbackModels are reported without preventing suggestions", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["bad", "stub/suggest", "backup/fast"] })
+  try {
+    expect(harness.toasts.map((toast) => toast.message)).toEqual(["Invalid fallbackModels ignored: bad"])
+    harness.emit("session.execution.succeeded", { id: "invalid-fallback", data: { sessionID: "session-a" } })
+    await tick(40)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("ok stub/suggest")
+  } finally {
+    harness.unload()
+  }
+})
+
 test("quota failure switches providers quietly, logs the switch and skips the primary next turn", async () => {
   const harness = boot(100, 40, plugin, { fallbackModels: ["stub/suggest", " backup/fast ", "backup/fast"] })
   const calls: string[] = []
@@ -192,6 +214,179 @@ test("quota failure switches providers quietly, logs the switch and skips the pr
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("ok backup/fast")
     expect(harness.lastAlert()?.message).toContain("stub/suggest: quota")
+    expect(harness.lastAlert()?.message).toContain("fallbacks stub/suggest -> backup/fast")
+    expect(harness.lastAlert()?.message).toMatch(/cooling stub\/suggest 1[45]m/)
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest reset clears cooldowns so the primary is tried again", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  const calls: string[] = []
+  let quota = true
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      const { model } = args[0] as { model: { providerID: string; id: string } }
+      calls.push(model.providerID + "/" + model.id)
+      if (model.providerID === "stub" && quota) throw { status: 429, error: { code: "insufficient_quota" } }
+      return { text: "run the new test suite" }
+    }
+    harness.emit("session.execution.succeeded", { id: "reset-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toEqual(["stub/suggest", "backup/fast"])
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toMatch(/cooling stub\/suggest/)
+    await harness.dispatchSuggest("reset")
+    expect(harness.toasts.at(-1)?.message).toBe("Suggestion retry state reset")
+    quota = false
+    harness.emit("session.execution.succeeded", { id: "reset-2", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toEqual(["stub/suggest", "backup/fast", "stub/suggest"])
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor checks primary and fallbacks with a minimal prompt", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  try {
+    const prompts: { prompt: string; model: { providerID: string; id: string } }[] = []
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      prompts.push(args[0] as (typeof prompts)[number])
+      return { text: "OK" }
+    }
+    await harness.dispatchSuggest("doctor")
+    expect(prompts.map((item) => item.model.providerID + "/" + item.model.id)).toEqual(["stub/suggest", "backup/fast"])
+    expect(prompts.every((item) => item.prompt === "Reply with OK.")).toBe(true)
+    expect(harness.toasts.some((toast) => toast.message === "Checking suggestion models...")).toBe(true)
+    const body = harness.lastAlert()?.message ?? ""
+    expect(body).toContain("Minimal check; no conversation transcript is sent.")
+    expect(body).toContain("stub/suggest (primary): ok")
+    expect(body).toContain("backup/fast (fallback): ok")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor reports failed models", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      const { model } = args[0] as { model: { providerID: string } }
+      if (model.providerID === "stub") throw Object.assign(new Error("quota exhausted"), { status: 429 })
+      return { text: "OK" }
+    }
+    await harness.dispatchSuggest("doctor")
+    const body = harness.lastAlert()?.message ?? ""
+    expect(body).toContain("stub/suggest (primary): failed — quota exhausted")
+    expect(body).toContain("backup/fast (fallback): ok")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("disabledPaths block suggestions for that directory", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project"] })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "should not run" }
+    }
+    harness.emit("session.execution.succeeded", { id: "disabled-path-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toBe(0)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("No generation attempts recorded yet.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("disabledPaths use the session location, allow siblings and block doctor/acceptance", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project/secret"] })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "run the new test suite" }
+    }
+    harness.sessions.get("session-a")!.location = { directory: "/project/secret-copy" }
+    harness.emit("session.execution.succeeded", { id: "sibling-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toBe(1)
+    harness.sessions.get("session-a")!.location = { directory: "/project/secret/sub" }
+    const accept = harness.commands.get("ghost.accept.tab")!.enabled as () => boolean
+    expect(accept()).toBe(false)
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(1)
+    expect(harness.lastAlert()?.message).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("disabledPaths fail closed when the session location is unknown", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project"] })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "should not run" }
+    }
+    harness.sessions.get("session-a")!.location = undefined
+    harness.emit("session.execution.succeeded", { id: "unknown-location-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toBe(0)
+    await harness.dispatchSuggest("doctor")
+    expect(harness.lastAlert()?.message).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("frame synchronization errors are recorded instead of becoming unhandled", async () => {
+  const harness = boot(100, 40)
+  try {
+    harness.emit("session.execution.succeeded", { id: "frame-error-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    const router = harness.context.ui.router as unknown as { current: () => Route }
+    const original = router.current
+    let fail = true
+    router.current = () => {
+      if (fail) {
+        fail = false
+        throw new Error("bad renderer tree")
+      }
+      return original()
+    }
+    await harness.frame.callback!(0)
+    router.current = original
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("display sync: bad renderer tree")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest reset aborts an in-flight doctor check", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  let signal: AbortSignal | undefined
+  let finish: ((value: { text: string }) => void) | undefined
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      signal = (args[1] as { signal?: AbortSignal } | undefined)?.signal
+      return new Promise<{ text: string }>((resolve) => { finish = resolve })
+    }
+    const check = harness.dispatchSuggest("doctor")
+    for (let index = 0; index < 20 && !signal; index++) await tick(5)
+    expect(signal).toBeDefined()
+    await harness.dispatchSuggest("reset")
+    expect(signal?.aborted).toBe(true)
+    finish?.({ text: "OK" })
+    await check
+    expect(harness.lastAlert()).toBeUndefined()
   } finally {
     harness.unload()
   }

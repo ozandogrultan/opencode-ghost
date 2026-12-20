@@ -300,3 +300,29 @@ test("an empty catalog is not cached", async () => {
   expect((await catalog.list(location, signal())).models).toHaveLength(1)
   expect((await catalog.list(location, signal())).cached).toBe(true)
 })
+
+test("catalog cache evicts the oldest location and drops stale data on a fresh empty read", async () => {
+  let reads = 0
+  let empty = false
+  const catalog = createCatalog({
+    model: {
+      default: async () => ({ location, data: undefined }),
+      list: async () => {
+        reads++
+        return { location, data: empty ? [] : [model()] }
+      },
+    },
+  } as never, 1000, () => 0, 2)
+  const at = (directory: string) => ({ directory })
+  await catalog.list(at("/a"), signal())
+  await catalog.list(at("/b"), signal())
+  expect((await catalog.list(at("/a"), signal())).cached).toBe(true)
+  await catalog.list(at("/c"), signal())
+  expect(reads).toBe(3)
+  expect((await catalog.list(at("/a"), signal())).cached).toBe(false)
+  expect(reads).toBe(4)
+  empty = true
+  expect((await catalog.list(at("/a"), signal(), true)).models).toEqual([])
+  empty = false
+  expect((await catalog.list(at("/a"), signal())).cached).toBe(false)
+})

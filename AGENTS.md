@@ -5,21 +5,24 @@
 An [opencode](https://opencode.ai) **V2 TUI plugin** that suggests your next
 prompt after each turn, rendered as a dimmed inline placeholder in the empty
 composer with `Tab`/`→` to accept, plus `/suggest` commands (`model`, `debug`,
-`log`). `README.md` is the user-facing contract — read it before changing
-behaviour.
+`log`, `doctor`, `reset`). `README.md` is the user-facing contract — read it
+before changing behaviour.
 
 ## Layout
 
 - `src/tui.tsx` — the plugin: `Plugin.define({ id, setup })`, execution hooks,
   generation, display-state tracking, the pre-render frame callback, the footer
   marker, the accept keymap, and `/suggest` commands/dialog.
-- `src/options.ts`, `src/text.ts`, `src/transcript.ts`, `src/stateless.ts`,
-  `src/composer.ts`, `src/lifecycle.ts`, `src/placeholder.ts`, `src/keymap.ts`,
+- `src/options.ts`, `src/paths.ts`, `src/text.ts`, `src/transcript.ts`,
+  `src/stateless.ts`, `src/fallback.ts`, `src/pipeline.ts`, `src/composer.ts`,
+  `src/lifecycle.ts`, `src/placeholder.ts`, `src/keymap.ts`,
   `src/diagnostics.ts`, `src/errors.ts` —
-  helpers (option parsing/validation, text normalization and model resolution,
-  transcript building, the `generate.text` call, composer discovery/eligibility
-  and pre-keymap input observation, debounce/cancellation/deduplication,
-  placeholder ownership, keymap layers, bounded diagnostics, and model/provider error classification).
+  helpers (option parsing/validation, directory privacy matching, text
+  normalization and model resolution, transcript building, single/timeout
+  generation calls, fallback cooldown policy, unified generation orchestration,
+  composer discovery/eligibility and pre-keymap input observation,
+  debounce/cancellation/deduplication, placeholder ownership, keymap layers,
+  bounded diagnostics, and model/provider error classification).
 - `assets/` — README logo (`logo.svg`) and square mark (`icon.svg`); wordmark is
   outlined DejaVu Sans Mono Bold paths, no font dependency.
 - `test/` — bun tests (`bun test`); `bunfig.toml` preloads OpenTUI's reactive Solid build.
@@ -54,10 +57,17 @@ bash scripts/changelog.sh check
   family policy. Only explicit `fallbackModels` may follow the primary; never
   infer a backup from the main model or catalog. Recheck cancellation and route
   before each attempt. Keep cooldowns bounded, in memory and location-scoped.
+  Route both fallback modes through `src/pipeline.ts`.
+- **Directory pauses are hard boundaries.** `disabledPaths` blocks generation,
+  accepted suggestions and `/suggest doctor` for matching directories and their
+  descendants, without matching sibling prefix paths. Check the session's own
+  location, fail closed when it is unknown, canonicalize symlinks and report
+  invalid entries.
 - **Diagnostics stay bounded.** Retain at most 20 generation outcomes and 20
-  display changes in memory. `/suggest log` shows both in a centered, scrollable
-  dialog; `/suggest debug` persists toast verbosity. Include reached-stage
-  timings, but never persist diagnostic history.
+  display changes in memory, with error details capped at 300 characters.
+  `/suggest log` shows fallback order, active cooldowns and both histories in a
+  centered, scrollable dialog; `/suggest debug` persists toast verbosity.
+  Include reached-stage timings, but never persist diagnostic history.
 - **Direct insertion, no clipboard.** Identify the editor through a session-scoped `prompt.footer`
   marker and public renderer ancestry, checking the host composer's clipboard
   expansion method as an identity guard. The host textarea has no explicit ID.

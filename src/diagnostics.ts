@@ -1,3 +1,7 @@
+import { clip } from "./text"
+
+export const MAX_ERROR_DETAIL = 300
+
 export type DiagnosticOutcome = "ok" | "empty" | "echo" | "unavailable" | "error" | "aborted" | "shown" | "hidden"
 
 export type StageTimings = { syncMs?: number; modelMs?: number; generationMs?: number }
@@ -47,7 +51,7 @@ export function errorDetail(error: unknown): string {
       : error === undefined || error === null
         ? ""
         : String(error)
-  return text.replace(/\s+/g, " ").trim() || "unknown error"
+  return clip(text, MAX_ERROR_DETAIL) || "unknown error"
 }
 
 const OUTCOME_LABELS: Record<DiagnosticOutcome, string> = {
