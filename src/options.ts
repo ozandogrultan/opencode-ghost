@@ -1,9 +1,10 @@
-import { parseModel } from "./text"
+import { parseModel, type SuggestionModel } from "./text"
 import { canonicalKey, isValidKey } from "./composer"
 
 export type GhostOptions = {
   enabled?: boolean
   model?: string
+  fallbackModels?: string[]
   acceptKeys?: string[]
   maxChars?: number
   idleDelayMs?: number
@@ -14,6 +15,7 @@ export type GhostOptions = {
 export type ResolvedOptions = {
   enabled: boolean
   model: string | undefined
+  fallbackModels: SuggestionModel[]
   acceptKeys: string[]
   maxChars: number
   idleDelayMs: number
@@ -75,6 +77,9 @@ export function resolveOptions(options: Readonly<Record<string, unknown>> | unde
   return {
     enabled: typeof input.enabled === "boolean" ? input.enabled : DEFAULTS.enabled,
     model: typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined,
+    fallbackModels: Array.isArray(input.fallbackModels)
+      ? input.fallbackModels.flatMap((spec) => typeof spec === "string" ? parseModel(spec.trim()) ?? [] : [])
+      : [],
     acceptKeys: acceptKeys.length > 0 ? acceptKeys : [...DEFAULTS.acceptKeys],
     maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULTS.maxChars,
     idleDelayMs:

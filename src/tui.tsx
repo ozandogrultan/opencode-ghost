@@ -10,7 +10,8 @@ import { acceptCommand, acceptShortcuts, ghostBaseLayer, ghostSuggestLayer } fro
 import { parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
 import { createInlinePlaceholder, dimPlaceholderColor } from "./placeholder"
 import { SuggestionModelError } from "./errors"
-import { createMissingModels, generateSuggestion } from "./stateless"
+import { createFallbacks } from "./fallback"
+import { createMissingModels, generateOnce, generateSuggestion } from "./stateless"
 import { catalogLists, createCatalog, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
@@ -48,6 +49,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const diagnostics = createDiagnostics()
     const catalog = createCatalog(context.client)
     const missingModels = createMissingModels()
+    const fallbacks = createFallbacks()
 
     const note = (entry: Omit<DiagnosticEntry, "at">) => {
       const recorded = diagnostics.record(entry)
@@ -72,7 +74,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
     const warnGeneration = (error: unknown) => {
       lifecycle.warn(() => context.ui.toast.show({
         title: "Ghost",
-        message: error instanceof SuggestionModelError || error instanceof Error && /^(No default small model|Invalid suggestion model)/.test(error.message)
+        message: error instanceof SuggestionModelError || error instanceof Error && /^(No suggestion model|No default small model|Invalid suggestion model)/.test(error.message)
           ? error.message
           : "Suggestions unavailable. Use /suggest model provider/model to select a supported generation model.",
         variant: "warning",
@@ -92,8 +94,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
           stages[stage] = Date.now() - start
         }
       }
+      const skips: string[] = []
       const noteGeneration = (entry: Omit<DiagnosticEntry, "at" | "sessionID" | "durationMs" | "stages">) =>
-        note({ ...entry, sessionID, durationMs: elapsed(), stages: { ...stages } })
+        note({ ...entry, detail: [...skips, entry.detail].filter(Boolean).join("; ") || undefined,
+          sessionID, durationMs: elapsed(), stages: { ...stages } })
       let model: SuggestionModel | undefined
       let failure: unknown
       let syncing = true
@@ -113,19 +117,35 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         const explicit = suggestionModel(state.model, opts.model)
         model = await measure("modelMs", () => explicit
           ? resolveExplicitModel(context.client, location, signal, explicit, catalog)
-          : resolveSmallModel(context.client, location, signal, session, catalog))
+          : resolveSmallModel(context.client, location, signal, session, catalog).catch((error) => {
+            if (!opts.fallbackModels.length || !isNoSmallModel(error)) throw error
+            return undefined
+          }))
         if (signal.aborted) return
         if (!canGenerate(sessionID)) {
           cancelSuggestion()
           return
         }
-        if (!model) {
+        if (!model && !opts.fallbackModels.length) {
           noteGeneration({ outcome: "unavailable", detail: "model catalog is empty" })
           return
         }
-        const raw = await measure("generationMs", () => generateSuggestion(
+        const prompt = suggestionPrompt(opts.system, transcript, opts.maxChars)
+        const primary = model
+        if (!primary) skips.push("no default model")
+        const raw = await measure("generationMs", () => opts.fallbackModels.length ? fallbacks.generate(
+          location, primary ? [primary, ...opts.fallbackModels] : opts.fallbackModels,
+          signal, () => canGenerate(sessionID),
+          async (candidate, current) => {
+            const resolved = candidate === primary ? primary : await resolveExplicitModel(context.client, location, current, candidate, catalog)
+            if (!resolved || current.aborted || !canGenerate(sessionID)) return
+            model = resolved
+            return (await generateOnce(context.client, prompt, resolved, current)).text
+          },
+          (candidate, reason) => { if (skips.length < 10) skips.push(modelLabel(candidate) + ": " + reason) },
+        ) : generateSuggestion(
           context.client,
-          suggestionPrompt(opts.system, transcript, opts.maxChars),
+          prompt,
           model,
           signal,
           {
@@ -136,8 +156,8 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
             missing: missingModels.at(location),
           },
         ))
+        if (signal.aborted || !model) return
         const label = modelLabel(model)
-        if (signal.aborted) return
         if (failure) {
           const modelError = failure instanceof SuggestionModelError ? failure : undefined
           noteGeneration({
@@ -332,6 +352,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         lifecycle.resetWarning()
         catalog.clear()
         missingModels.clear()
+        fallbacks.clear()
         await updateState((draft) => { draft.model = command.model })
         cancelSuggestion()
         context.ui.toast.show({ message: `Suggestion model: ${state.model ?? opts.model ?? "OpenCode small default"}` })
@@ -397,6 +418,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       }
       context.ui.toast.show({ message: "Prompt suggestions: on" })
       catalog.clear()
+      fallbacks.clear()
       const route = context.ui.router.current()
       if (route.type === "session") void lifecycle.run(route.sessionID)
       })

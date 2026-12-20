@@ -51,8 +51,9 @@ bash scripts/changelog.sh check
   which creates no session. Never reintroduce a hidden-session fallback.
 - **Default to the small model.** Runtime and option overrides precede the
   effective public title-agent model, then the host's same-provider small-model
-  family policy. Never call generation without a resolved model or fall back to
-  the main model/another provider. Recheck cancellation and route after resolution.
+  family policy. Only explicit `fallbackModels` may follow the primary; never
+  infer a backup from the main model or catalog. Recheck cancellation and route
+  before each attempt. Keep cooldowns bounded, in memory and location-scoped.
 - **Diagnostics stay bounded.** Retain at most 20 generation outcomes and 20
   display changes in memory. `/suggest log` shows both in a centered, scrollable
   dialog; `/suggest debug` persists toast verbosity. Include reached-stage
