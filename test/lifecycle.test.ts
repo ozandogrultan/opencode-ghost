@@ -124,6 +124,23 @@ test("input interruption aborts active and pending work without clearing a retai
   expect(clears).toBe(3)
 })
 
+test("a rejected generate does not prevent later scheduled runs", async () => {
+  let calls = 0
+  const lifecycle = createLifecycle(0, () => true, async () => {
+    calls++
+    if (calls === 1) throw new Error("unexpected failure")
+  }, () => {})
+  try {
+    lifecycle.succeeded("first", "session")
+    await Bun.sleep(10)
+    lifecycle.succeeded("second", "session")
+    await Bun.sleep(10)
+    expect(calls).toBe(2)
+  } finally {
+    lifecycle.dispose()
+  }
+})
+
 test("warning is shown only once per load and never after unload", () => {
   let warnings = 0
   const lifecycle = createLifecycle(0, () => true, async () => {}, () => {})

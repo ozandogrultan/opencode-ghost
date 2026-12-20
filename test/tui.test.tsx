@@ -173,6 +173,19 @@ function boot(width = 100, height = 40, ghost = plugin, options: Record<string, 
   return { ...harness, unloadPlugin: () => cleanup?.(), unload: () => { harness.closeDialog(); cleanup?.(); disposeRoot() } }
 }
 
+test("invalid fallbackModels are reported without preventing suggestions", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["bad", "stub/suggest", "backup/fast"] })
+  try {
+    expect(harness.toasts.map((toast) => toast.message)).toEqual(["Invalid fallbackModels ignored: bad"])
+    harness.emit("session.execution.succeeded", { id: "invalid-fallback", data: { sessionID: "session-a" } })
+    await tick(40)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("ok stub/suggest")
+  } finally {
+    harness.unload()
+  }
+})
+
 test("quota failure switches providers quietly, logs the switch and skips the primary next turn", async () => {
   const harness = boot(100, 40, plugin, { fallbackModels: ["stub/suggest", " backup/fast ", "backup/fast"] })
   const calls: string[] = []
@@ -192,6 +205,91 @@ test("quota failure switches providers quietly, logs the switch and skips the pr
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("ok backup/fast")
     expect(harness.lastAlert()?.message).toContain("stub/suggest: quota")
+    expect(harness.lastAlert()?.message).toContain("fallbacks stub/suggest -> backup/fast")
+    expect(harness.lastAlert()?.message).toMatch(/cooling stub\/suggest 1[45]m/)
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest reset clears cooldowns so the primary is tried again", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  const calls: string[] = []
+  let quota = true
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      const { model } = args[0] as { model: { providerID: string; id: string } }
+      calls.push(model.providerID + "/" + model.id)
+      if (model.providerID === "stub" && quota) throw { status: 429, error: { code: "insufficient_quota" } }
+      return { text: "run the new test suite" }
+    }
+    harness.emit("session.execution.succeeded", { id: "reset-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toEqual(["stub/suggest", "backup/fast"])
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toMatch(/cooling stub\/suggest/)
+    await harness.dispatchSuggest("reset")
+    expect(harness.toasts.at(-1)?.message).toBe("Suggestion retry state reset")
+    quota = false
+    harness.emit("session.execution.succeeded", { id: "reset-2", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toEqual(["stub/suggest", "backup/fast", "stub/suggest"])
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor checks primary and fallbacks with a minimal prompt", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  try {
+    const prompts: { prompt: string; model: { providerID: string; id: string } }[] = []
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      prompts.push(args[0] as (typeof prompts)[number])
+      return { text: "OK" }
+    }
+    await harness.dispatchSuggest("doctor")
+    expect(prompts.map((item) => item.model.providerID + "/" + item.model.id)).toEqual(["stub/suggest", "backup/fast"])
+    expect(prompts.every((item) => item.prompt === "Reply with OK.")).toBe(true)
+    expect(harness.toasts.some((toast) => toast.message === "Checking suggestion models...")).toBe(true)
+    const body = harness.lastAlert()?.message ?? ""
+    expect(body).toContain("Minimal check; no conversation transcript is sent.")
+    expect(body).toContain("stub/suggest (primary): ok")
+    expect(body).toContain("backup/fast (fallback): ok")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor reports failed models", async () => {
+  const harness = boot(100, 40, plugin, { fallbackModels: ["backup/fast"] })
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      const { model } = args[0] as { model: { providerID: string } }
+      if (model.providerID === "stub") throw Object.assign(new Error("quota exhausted"), { status: 429 })
+      return { text: "OK" }
+    }
+    await harness.dispatchSuggest("doctor")
+    const body = harness.lastAlert()?.message ?? ""
+    expect(body).toContain("stub/suggest (primary): failed — quota exhausted")
+    expect(body).toContain("backup/fast (fallback): ok")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("disabledPaths block suggestions for that directory", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project"] })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "should not run" }
+    }
+    harness.emit("session.execution.succeeded", { id: "disabled-path-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    expect(calls).toBe(0)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("No generation attempts recorded yet.")
   } finally {
     harness.unload()
   }

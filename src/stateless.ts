@@ -15,7 +15,7 @@ export const MODEL_UNAVAILABLE_RETRY_MS: readonly number[] = [1000, 2000, 4000, 
 /** Whether a freshly read catalog lists the model; `undefined` when the catalog is empty or unreadable. */
 export type ModelListed = (model: SuggestionModel, signal: AbortSignal) => Promise<boolean | undefined>
 
-function pause(ms: number, signal: AbortSignal): Promise<void> {
+export function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve()
     const done = () => {
@@ -26,6 +26,28 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(done, ms)
     signal.addEventListener("abort", done)
   })
+}
+
+export async function withTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  parent: AbortSignal,
+  ms: number,
+): Promise<T> {
+  const controller = new AbortController()
+  const signal = AbortSignal.any([parent, controller.signal])
+  const timer = setTimeout(() => controller.abort(new Error("Operation timed out")), ms)
+  let rejectCancelled!: (reason: unknown) => void
+  const cancelled = new Promise<never>((_, reject) => { rejectCancelled = reject })
+  const onAbort = () => rejectCancelled(signal.reason)
+  if (signal.aborted) onAbort()
+  else signal.addEventListener("abort", onAbort, { once: true })
+  try {
+    // A client that ignores cancellation must not hold up the next attempt.
+    return await Promise.race([run(signal), cancelled])
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener("abort", onAbort)
+  }
 }
 
 export type MissingModels = {

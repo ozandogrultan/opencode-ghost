@@ -3,6 +3,7 @@ import {
   createDiagnostics,
   DIAGNOSTIC_HISTORY_LIMIT,
   errorDetail,
+  MAX_ERROR_DETAIL,
   formatDiagnostic,
   formatDiagnostics,
   modelLabel,
@@ -48,6 +49,12 @@ describe("errorDetail", () => {
     expect(errorDetail("boom")).toBe("boom")
     expect(errorDetail(undefined)).toBe("unknown error")
     expect(errorDetail("   ")).toBe("unknown error")
+  })
+
+  test("bounds long provider errors", () => {
+    const detail = errorDetail(new Error("x".repeat(MAX_ERROR_DETAIL * 3)))
+    expect(detail.length).toBe(MAX_ERROR_DETAIL)
+    expect(detail.endsWith("…")).toBe(true)
   })
 })
 

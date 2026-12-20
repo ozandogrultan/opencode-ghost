@@ -1,10 +1,12 @@
 import { parseModel, type SuggestionModel } from "./text"
 import { canonicalKey, isValidKey } from "./composer"
+import { normalizeDisabledPaths } from "./paths"
 
 export type GhostOptions = {
   enabled?: boolean
   model?: string
   fallbackModels?: string[]
+  disabledPaths?: string[]
   acceptKeys?: string[]
   maxChars?: number
   idleDelayMs?: number
@@ -16,6 +18,7 @@ export type ResolvedOptions = {
   enabled: boolean
   model: string | undefined
   fallbackModels: SuggestionModel[]
+  disabledPaths: string[]
   acceptKeys: string[]
   maxChars: number
   idleDelayMs: number
@@ -66,6 +69,32 @@ export function removedOptionKeys(raw: Readonly<Record<string, unknown>> | undef
   return REMOVED_OPTION_KEYS.filter((key) => key in raw)
 }
 
+function parseFallbackModels(value: unknown): { models: SuggestionModel[]; invalid: string[] } {
+  if (value === undefined) return { models: [], invalid: [] }
+  if (!Array.isArray(value)) return { models: [], invalid: ["expected an array"] }
+  const models: SuggestionModel[] = []
+  const invalid: string[] = []
+  const seen = new Set<string>()
+  for (const [index, spec] of value.entries()) {
+    const label = typeof spec === "string" ? spec.trim() : String(spec)
+    const model = typeof spec === "string" ? parseModel(label) : undefined
+    if (!model) {
+      invalid.push(label || `fallbackModels[${index}]`)
+      continue
+    }
+    const key = JSON.stringify(model)
+    if (!seen.has(key)) {
+      seen.add(key)
+      models.push(model)
+    }
+  }
+  return { models, invalid }
+}
+
+export function invalidFallbackModels(options: Readonly<Record<string, unknown>> | undefined): string[] {
+  return parseFallbackModels((options as GhostOptions | undefined)?.fallbackModels).invalid
+}
+
 export function resolveOptions(options: Readonly<Record<string, unknown>> | undefined): ResolvedOptions {
   const input = (options ?? {}) as GhostOptions
   const maxChars = input.maxChars
@@ -77,9 +106,8 @@ export function resolveOptions(options: Readonly<Record<string, unknown>> | unde
   return {
     enabled: typeof input.enabled === "boolean" ? input.enabled : DEFAULTS.enabled,
     model: typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined,
-    fallbackModels: Array.isArray(input.fallbackModels)
-      ? input.fallbackModels.flatMap((spec) => typeof spec === "string" ? parseModel(spec.trim()) ?? [] : [])
-      : [],
+    fallbackModels: parseFallbackModels(input.fallbackModels).models,
+    disabledPaths: normalizeDisabledPaths(input.disabledPaths),
     acceptKeys: acceptKeys.length > 0 ? acceptKeys : [...DEFAULTS.acceptKeys],
     maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULTS.maxChars,
     idleDelayMs:
@@ -96,6 +124,8 @@ export type SuggestCommand =
   | { type: "toggle" }
   | { type: "model"; model: string | undefined }
   | { type: "debug"; value: boolean | undefined }
+  | { type: "doctor" }
+  | { type: "reset" }
   | { type: "log" }
   | { type: "invalid" }
 
@@ -103,6 +133,8 @@ export function parseSuggestCommand(input: string | undefined): SuggestCommand {
   const raw = input?.trim() ?? ""
   if (!raw) return { type: "toggle" }
   if (raw === "log") return { type: "log" }
+  if (raw === "doctor") return { type: "doctor" }
+  if (raw === "reset") return { type: "reset" }
   if (raw === "debug") return { type: "debug", value: undefined }
   const debug = /^debug\s+(on|off)$/.exec(raw)
   if (debug) return { type: "debug", value: debug[1] === "on" }

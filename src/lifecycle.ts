@@ -31,7 +31,7 @@ export function createLifecycle(delay: number, allowed: (sessionID: string) => b
       completed.add(id)
       if (completed.size > COMPLETION_HISTORY_LIMIT) completed.delete(completed.values().next().value!)
       cancel()
-      timer = setTimeout(() => { timer = undefined; void run(sessionID) }, delay)
+      timer = setTimeout(() => { timer = undefined; void run(sessionID).catch(() => {}) }, delay)
     },
     active: () => timer !== undefined || controller !== undefined,
     resetWarning() { warned = false },

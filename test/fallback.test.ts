@@ -55,6 +55,29 @@ test("cooldowns are scoped, resettable and return to the primary after expiry", 
   expect(await run("here")).toBe("small")
 })
 
+test("snapshot reports location-scoped cooldowns and resetModel clears one", async () => {
+  let now = 1000
+  const chain = createFallbacks(() => now)
+  let fail = true
+  const run = () => chain.generate("here", candidates, new AbortController().signal, allowed, async (model) => {
+    if (model === primary && fail) throw { status: 429, code: "insufficient_quota" }
+    return "ok"
+  }, noop)
+  await run()
+  expect(chain.snapshot("here")).toEqual([{ model: primary, remainingMs: 900_000 }])
+  expect(chain.snapshot("there")).toEqual([])
+  now = 1001
+  expect(chain.snapshot("here")[0]?.remainingMs).toBe(899_999)
+  chain.resetModel("there", primary)
+  expect(chain.snapshot("here")).toHaveLength(1)
+  fail = false
+  chain.resetModel("here", primary)
+  expect(chain.snapshot("here")).toEqual([])
+  now = 905_000
+  await run()
+  expect(chain.snapshot("here")).toEqual([])
+})
+
 test("empty responses and unexpected failures stop the chain", async () => {
   const signal = new AbortController().signal
   let calls = 0

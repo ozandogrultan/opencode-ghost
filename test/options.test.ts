@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { DEFAULT_SYSTEM, parseSuggestCommand, removedOptionKeys, resolveOptions } from "../src/options"
+import { DEFAULT_SYSTEM, invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions } from "../src/options"
 
 describe("resolveOptions", () => {
   test("booleans reject truthy and falsy nonboolean values", () => {
@@ -23,6 +23,7 @@ describe("resolveOptions", () => {
     expect(opts.recentMessages).toBe(10)
     expect(opts.system).toBe(DEFAULT_SYSTEM)
     expect(opts.model).toBeUndefined()
+    expect(opts.disabledPaths).toEqual([])
   })
 
   test("honors overrides", () => {
@@ -34,6 +35,7 @@ describe("resolveOptions", () => {
       idleDelayMs: 0,
       recentMessages: 3,
       system: "hi",
+      disabledPaths: [" /project ", "", "/project"],
     })
     expect(opts.enabled).toBe(false)
     expect(opts.model).toBe("openai/gpt-5")
@@ -42,6 +44,18 @@ describe("resolveOptions", () => {
     expect(opts.idleDelayMs).toBe(0)
     expect(opts.recentMessages).toBe(3)
     expect(opts.system).toBe("hi")
+    expect(opts.disabledPaths).toEqual(["/project"])
+    expect(resolveOptions({ fallbackModels: [" a/b ", "a/b", "bad", 4, "c/d"] }).fallbackModels).toEqual([
+      { providerID: "a", modelID: "b" },
+      { providerID: "c", modelID: "d" },
+    ])
+  })
+
+  test("reports invalid fallback entries instead of silently dropping them", () => {
+    expect(invalidFallbackModels(undefined)).toEqual([])
+    expect(invalidFallbackModels({ fallbackModels: ["a/b"] })).toEqual([])
+    expect(invalidFallbackModels({ fallbackModels: "a/b" })).toEqual(["expected an array"])
+    expect(invalidFallbackModels({ fallbackModels: ["", null, "4", "bad", "c/d"] })).toEqual(["fallbackModels[0]", "null", "4", "bad"])
   })
 
   test("rejects invalid values", () => {
@@ -70,13 +84,15 @@ describe("resolveOptions", () => {
 })
 
 describe("parseSuggestCommand", () => {
-  test("parses toggle, model, debug and log verbs", () => {
+  test("parses toggle, model, debug, log, doctor and reset verbs", () => {
     expect(parseSuggestCommand(undefined)).toEqual({ type: "toggle" })
     expect(parseSuggestCommand("   ")).toEqual({ type: "toggle" })
     expect(parseSuggestCommand("debug")).toEqual({ type: "debug", value: undefined })
     expect(parseSuggestCommand("debug on")).toEqual({ type: "debug", value: true })
     expect(parseSuggestCommand("debug off")).toEqual({ type: "debug", value: false })
     expect(parseSuggestCommand("log")).toEqual({ type: "log" })
+    expect(parseSuggestCommand("doctor")).toEqual({ type: "doctor" })
+    expect(parseSuggestCommand("reset")).toEqual({ type: "reset" })
     expect(parseSuggestCommand("model openai/gpt-5")).toEqual({ type: "model", model: "openai/gpt-5" })
     expect(parseSuggestCommand("model clear")).toEqual({ type: "model", model: undefined })
   })
