@@ -154,6 +154,27 @@ describe("resolveExplicitModel with @", () => {
   test("uses the variant when only the base model exists", async () => {
     expect(await run([info("claude", ["low", "high"])], "v/claude@high")).toEqual({ providerID: "v", modelID: "claude", variant: "high" })
   })
+  test("rereads a cached catalog before treating an unlisted literal ID as a variant", async () => {
+    const resolve = async (cachedModels: unknown[], freshModels: unknown[], spec: string) => {
+      const reads: boolean[] = []
+      const catalog = {
+        async list(_location: unknown, _signal: AbortSignal, fresh = false) {
+          reads.push(fresh)
+          return { models: fresh ? freshModels : cachedModels, cached: !fresh }
+        },
+        clear() {},
+      } as never
+      const model = await resolveExplicitModel(api(), {} as never, new AbortController().signal, parseModel(spec)!, catalog)
+      return { model, reads }
+    }
+    const literal = info("claude@2025")
+    expect(await resolve([info("claude")], [info("claude"), literal], "v/claude@2025"))
+      .toEqual({ model: { providerID: "v", modelID: "claude@2025" }, reads: [false, true] })
+    expect(await resolve([literal], [], "v/claude@2025"))
+      .toEqual({ model: { providerID: "v", modelID: "claude@2025" }, reads: [false] })
+    expect(await resolve([info("claude", ["high"])], [], "v/claude@high"))
+      .toEqual({ model: { providerID: "v", modelID: "claude", variant: "high" }, reads: [false] })
+  })
   test("falls back to the variant reading when the catalog is unavailable", async () => {
     expect(await run([], "v/claude@high")).toEqual({ providerID: "v", modelID: "claude", variant: "high" })
   })
