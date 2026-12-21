@@ -471,6 +471,49 @@ test("a retry pause ends without another request when the session becomes inelig
     }
   }
 })
+test("a stalled primary lookup uses the configured model as written", async () => {
+  for (const [spec, variant] of [["stub/suggest", undefined], ["stub/suggest@high", "high"]] as const) {
+    const harness = boot(100, 40, createGhostPlugin([], 20), { model: spec })
+    const requests: unknown[] = []
+    try {
+      harness.clientState.modelList = () => new Promise(() => {})
+      harness.clientState.generateText = async (...args: unknown[]) => {
+        requests.push((args[0] as { model: unknown }).model)
+        return { text: "run the new test suite" }
+      }
+      harness.emit("session.execution.succeeded", { id: `stalled-${spec}`, data: { sessionID: "session-a" } })
+      await tick(80)
+      expect(requests).toEqual([{ providerID: "stub", id: "suggest", ...(variant ? { variant } : {}) }])
+      await harness.dispatchSuggest("log")
+      expect(harness.lastAlert()?.message).toContain("suggestion retained")
+      expect(harness.lastAlert()?.message).toContain("primary model lookup timed out")
+    } finally {
+      harness.unload()
+    }
+  }
+})
+
+test("a stalled default-model lookup moves to the backup, or reports the timeout without one", async () => {
+  for (const fallbackModels of [["backup/fast"], []]) {
+    const harness = boot(100, 40, createGhostPlugin([], 20), { model: undefined, fallbackModels })
+    const calls: string[] = []
+    try {
+      harness.clientState.agentList = () => new Promise(() => {})
+      harness.clientState.generateText = async (...args: unknown[]) => {
+        calls.push((args[0] as { model: { providerID: string } }).model.providerID)
+        return { text: "run the new test suite" }
+      }
+      harness.emit("session.execution.succeeded", { id: `stalled-default-${fallbackModels.length}`, data: { sessionID: "session-a" } })
+      await tick(80)
+      expect(calls).toEqual(fallbackModels.length ? ["backup"] : [])
+      expect(harness.toasts).toHaveLength(fallbackModels.length ? 0 : 1)
+      await harness.dispatchSuggest("log")
+      expect(harness.lastAlert()?.message).toContain("timed out")
+    } finally {
+      harness.unload()
+    }
+  }
+})
 test("a succeeded turn produces a suggestion via the stubbed generation client", async () => {
   const harness = boot()
   try {

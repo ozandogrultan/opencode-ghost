@@ -175,6 +175,22 @@ describe("resolveExplicitModel with @", () => {
     expect(await resolve([info("claude", ["high"])], [], "v/claude@high"))
       .toEqual({ model: { providerID: "v", modelID: "claude", variant: "high" }, reads: [false] })
   })
+  test("a failed or empty reread uses the variant reading and a cancelled one returns nothing", async () => {
+    for (const outcome of ["failed", "empty", "cancelled"] as const) {
+      const controller = new AbortController()
+      const catalog = {
+        async list(_location: unknown, _signal: AbortSignal, fresh = false) {
+          if (!fresh) return { models: [info("claude")], cached: true }
+          if (outcome === "failed") throw new Error("offline")
+          if (outcome === "cancelled") controller.abort()
+          return { models: [], cached: false }
+        },
+        clear() {},
+      } as never
+      const model = await resolveExplicitModel(api(), {} as never, controller.signal, parseModel("v/claude@2025")!, catalog)
+      expect(model).toEqual(outcome === "cancelled" ? undefined : { providerID: "v", modelID: "claude", variant: "2025" })
+    }
+  })
   test("falls back to the variant reading when the catalog is unavailable", async () => {
     expect(await run([], "v/claude@high")).toEqual({ providerID: "v", modelID: "claude", variant: "high" })
   })
