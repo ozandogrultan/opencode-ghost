@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-21
+
+### Fixed
+
+- Reread the catalog before treating an @ suffix as a variant (#51)
+
 ## [1.6.0] - 2026-12-21
 
 ### Added
@@ -373,6 +379,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Options for `model`, `acceptKeys`, `maxChars`, `idleDelayMs`,
   `recentMessages` and `system`.
 
+[1.6.1]: https://github.com/ozandogrultan/opencode-ghost/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/ozandogrultan/opencode-ghost/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/ozandogrultan/opencode-ghost/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/ozandogrultan/opencode-ghost/compare/v1.3.18...v1.4.0
