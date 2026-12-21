@@ -147,7 +147,7 @@ test("cooldowns and dedup treat variants as distinct models", async () => {
 })
 
 test("cooldowns key resolved models, including literal IDs, and reset by the resolved model", async () => {
-  const chain = createFallbacks()
+  const chain = createFallbacks(() => 0)
   const literal = { providerID: "v", modelID: "claude", variant: "2025", literalID: "claude@2025" }
   const resolved = { providerID: "v", modelID: "claude@2025" }
   const run = () => chain.generate("here", [literal, resolved], new AbortController().signal, allowed, async () => {
