@@ -136,9 +136,14 @@ export async function resolveExplicitModel(
   const { literalID, ...spec } = model
   if (spec.variant && !literalID) return spec
   try {
-    const listed = await catalog.list(location, signal)
+    let listed = await catalog.list(location, signal)
     if (signal.aborted) return undefined
     const find = (id: string) => listed.models.find((info) => info.providerID === spec.providerID && info.id === id)
+    // A catalog cached during startup can be partial and lack the literal ID.
+    if (literalID && listed.cached && !find(literalID) && !find(spec.modelID)?.variants.some(({ id }) => id === spec.variant)) {
+      listed = await catalog.list(location, signal, true)
+      if (signal.aborted) return undefined
+    }
     if (literalID) {
       const literal = find(literalID)
       if (literal) return withLowEffortVariant({ providerID: spec.providerID, modelID: literalID }, literal)

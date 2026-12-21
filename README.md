@@ -195,7 +195,8 @@ configured variant uses its first supported `none`, `minimal` or `low` variant.
 To override that choice, append `@variant` to a model in `model`,
 `fallbackModels` or `/suggest model`. For example, `provider/fast@high`
 requests the `high` variant of `fast`. If the catalog lists `fast@high`
-as a model ID, that exact ID takes precedence. If the catalog is unavailable,
+as a model ID, that exact ID takes precedence; Ghost rereads a cached catalog
+before ruling it out. If the catalog is unavailable,
 Ghost treats the suffix as a variant and lets the provider validate it.
 
 The model catalog is cached for five minutes
