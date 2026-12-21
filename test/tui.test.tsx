@@ -414,6 +414,63 @@ test("no default uses the configured backup; exhaustion emits one warning", asyn
   }
 })
 
+function providersStarting(harness: ReturnType<typeof boot>, failures: number) {
+  const calls: string[] = []
+  harness.clientState.generateText = async (...args: unknown[]) => {
+    const { model } = args[0] as { model: { providerID: string; id: string } }
+    calls.push(model.providerID + "/" + model.id)
+    if (calls.length <= failures) throw { _tag: "ModelNotFoundError", message: `Model not found: ${calls.at(-1)}` }
+    return { text: "run the new test suite" }
+  }
+  return calls
+}
+
+const startupModels = { fallbackModels: ["backup/one", "backup/two", "backup/three"] }
+
+test("the same turn recovers when every model is briefly not found during startup", async () => {
+  const harness = boot(100, 40, createGhostPlugin([1, 1]), startupModels)
+  try {
+    providersStarting(harness, 4)
+    harness.emit("session.execution.succeeded", { id: "startup-same", data: { sessionID: "session-a" } })
+    await tick(80)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("the next turn is not silenced after every model was not found during startup", async () => {
+  const harness = boot(100, 40, createGhostPlugin([]), startupModels)
+  try {
+    const calls = providersStarting(harness, 4)
+    harness.emit("session.execution.succeeded", { id: "startup-first", data: { sessionID: "session-a" } })
+    await tick(80)
+    expect(calls).toEqual(["stub/suggest", "backup/one", "backup/two", "backup/three"])
+    harness.emit("session.execution.succeeded", { id: "startup-next", data: { sessionID: "session-a" } })
+    await tick(80)
+    expect(calls.slice(4)).toEqual(["stub/suggest"])
+  } finally {
+    harness.unload()
+  }
+})
+test("a retry pause ends without another request when the session becomes ineligible", async () => {
+  for (const change of ["disabled", "route"] as const) {
+    const harness = boot(100, 40, createGhostPlugin([60]), { ...startupModels, disabledPaths: ["/private-project"] })
+    try {
+      const calls = providersStarting(harness, 4)
+      harness.emit("session.execution.succeeded", { id: `pause-${change}`, data: { sessionID: "session-a" } })
+      await tick(35)
+      expect(calls).toHaveLength(4)
+      if (change === "disabled") harness.sessions.get("session-a")!.location = { directory: "/private-project" }
+      else harness.setRoute({ type: "session", sessionID: "session-b" })
+      await tick(100)
+      expect(calls).toHaveLength(4)
+    } finally {
+      harness.unload()
+    }
+  }
+})
 test("a succeeded turn produces a suggestion via the stubbed generation client", async () => {
   const harness = boot()
   try {
@@ -833,6 +890,97 @@ test("an empty catalog on the default model path logs without a toast", async ()
     expect(harness.toasts).toHaveLength(0)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("model catalog is empty")
+  } finally {
+    harness.unload()
+  }
+})
+
+const variantModel = { providerID: "stub", id: "suggest", enabled: true, status: "active", family: "gpt-luna", capabilities: { input: ["text"], output: ["text"] }, variants: [{ id: "low" }, { id: "high" }] }
+
+async function variantRequests(options: Record<string, unknown>, run: (harness: ReturnType<typeof boot>, calls: string[]) => Promise<void>, failing: (variant: string | undefined) => boolean = () => true) {
+  const harness = boot(100, 40, plugin, options)
+  const calls: string[] = []
+  try {
+    harness.clientState.modelList = async () => ({ data: [variantModel] })
+    harness.clientState.modelDefault = async () => ({ data: variantModel })
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      const { model } = args[0] as { model: { providerID: string; id: string; variant?: string } }
+      calls.push(model.id + "@" + (model.variant ?? "-"))
+      if (failing(model.variant)) throw { status: 429, error: { code: "insufficient_quota" } }
+      return { text: "run the new test suite" }
+    }
+    await run(harness, calls)
+  } finally {
+    harness.unload()
+  }
+  return calls
+}
+
+const turn = async (harness: ReturnType<typeof boot>, id: string) => {
+  harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+  await tick(60)
+}
+
+test("generation dedups by resolved model: automatic low equals explicit low, explicit high stays distinct", async () => {
+  const options = { fallbackModels: ["stub/suggest", "stub/suggest@low", "stub/suggest@high", "stub/suggest@high"] }
+  expect(await variantRequests(options, (harness) => turn(harness, "v1"))).toEqual(["suggest@low", "suggest@high"])
+})
+
+test("reverse order keeps the distinct automatic low after explicit high", async () => {
+  const options = { model: "stub/suggest@high", fallbackModels: ["stub/suggest@low", "stub/suggest"] }
+  expect(await variantRequests(options, (harness) => turn(harness, "v2"))).toEqual(["suggest@high", "suggest@low"])
+})
+
+test("a persisted /suggest model override joins the same resolved chain", async () => {
+  const calls = await variantRequests({ fallbackModels: ["stub/suggest@low", "stub/suggest@high"] }, async (harness, calls) => {
+    await harness.dispatchSuggest("model stub/suggest@high")
+    await turn(harness, "v3")
+    expect(calls).toEqual(["suggest@high", "suggest@low"])
+    calls.length = 0
+    await harness.dispatchSuggest("model clear")
+    await turn(harness, "v4")
+    expect(calls).toEqual(["suggest@low", "suggest@high"])
+  })
+  expect(calls).toEqual(["suggest@low", "suggest@high"])
+})
+
+test("doctor sends one probe per resolved model in either order and resets its cooldown", async () => {
+  for (const [options, expected] of [
+    [{ fallbackModels: ["stub/suggest", "stub/suggest@low", "stub/suggest@high"] }, ["suggest@low", "suggest@high"]],
+    [{ model: "stub/suggest@high", fallbackModels: ["stub/suggest@low", "stub/suggest"] }, ["suggest@high", "suggest@low"]],
+  ] as const) {
+    const calls = await variantRequests(options, async (harness, calls) => {
+      await turn(harness, "d1")
+      await harness.dispatchSuggest("log")
+      expect(harness.lastAlert()?.message).toMatch(/cooling stub\/suggest@/)
+      calls.length = 0
+      harness.clientState.generateText = async (...args: unknown[]) => {
+        const { model } = args[0] as { model: { id: string; variant?: string } }
+        calls.push(model.id + "@" + (model.variant ?? "-"))
+        return { text: "OK" }
+      }
+      await harness.dispatchSuggest("doctor")
+      expect(calls).toEqual(expected as unknown as string[])
+      await harness.dispatchSuggest("log")
+      expect(harness.lastAlert()?.message).not.toMatch(/cooling/)
+    })
+    expect(calls.length).toBeGreaterThan(0)
+  }
+})
+
+test("doctor stops before sending when the location becomes disabled mid-check", async () => {
+  const harness = boot(100, 40, plugin, { disabledPaths: ["/project/secret"], fallbackModels: ["backup/fast"] })
+  const calls: string[] = []
+  try {
+    harness.sessions.get("session-a")!.location = { directory: "/project/open" }
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      calls.push((args[0] as { model: { providerID: string } }).model.providerID)
+      harness.sessions.get("session-a")!.location = { directory: "/project/secret/sub" }
+      return { text: "OK" }
+    }
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toEqual(["stub"])
+    expect(harness.lastAlert()?.message).toBe("Suggestions are disabled for this directory.")
   } finally {
     harness.unload()
   }

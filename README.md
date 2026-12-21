@@ -142,8 +142,8 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 | Option           | Type       | Default            | Notes                                                        |
 | ---------------- | ---------- | ------------------- | ------------------------------------------------------------- |
 | `enabled`        | `boolean`  | `true`              | Initial state; `/suggest` toggles it at runtime (persisted).  |
-| `model`          | `string`   | OpenCode small default | Explicit `provider/model` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
-| `fallbackModels` | `string[]` | `[]` | Ordered backup `provider/model` IDs. Only list providers you trust with the recent conversation. |
+| `model`          | `string`   | OpenCode small default | Explicit `provider/model` or `provider/model@variant` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
+| `fallbackModels` | `string[]` | `[]` | Ordered backup models, each with an optional `@variant`. Only list providers you trust with the recent conversation. |
 | `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...`. |
 | `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
@@ -160,6 +160,8 @@ still enforces `maxChars` when normalizing the displayed suggestion.
 
 - `/suggest` — toggle suggestions on/off (persisted).
 - `/suggest model openai/gpt-6-luna-fast` — set a persisted runtime model override.
+- `/suggest model provider/model@low` — request a specific variant. Use a
+  variant ID supported by that model.
 - `/suggest model clear` — clear the override and use the configured `model`,
   or the OpenCode small default, never the main model.
 - `/suggest debug` — toggle debug mode (persisted). While on, each non-aborted
@@ -190,7 +192,13 @@ the first enabled, active text-input/text-output catalog model in family order
 `gpt-luna`, `gemini-flash-lite`, `gemini-flash`, `claude-haiku`.
 Like OpenCode's title generation, an override, title or small model without a
 configured variant uses its first supported `none`, `minimal` or `low` variant.
-Catalog IDs are used directly. The model catalog is cached for five minutes
+To override that choice, append `@variant` to a model in `model`,
+`fallbackModels` or `/suggest model`. For example, `provider/fast@high`
+requests the `high` variant of `fast`. If the catalog lists `fast@high`
+as a model ID, that exact ID takes precedence. If the catalog is unavailable,
+Ghost treats the suffix as a variant and lets the provider validate it.
+
+The model catalog is cached for five minutes
 (cleared by `/suggest model` and re-enabling, and refetched once before reporting
 no small model when a cached catalog has no match); the agent list is read on
 each default-model resolution. Ghost never selects the main model as an
@@ -209,16 +217,22 @@ these illustrative IDs with models available to you:
 ```json
 {
   "model": "provider-a/small",
-  "fallbackModels": ["provider-b/fast", "provider-c/light"]
+  "fallbackModels": ["provider-b/fast@low", "provider-c/light"]
 }
 ```
 
 The usual primary selection still applies, including `/suggest model`. If no
 default resolves, Ghost starts with the first backup. Each attempted provider
 receives the same recent transcript and may charge for the request. Ghost tries
-each distinct provider/model once, in order, with up to 5 seconds per attempt
-and 15 seconds total after primary resolution. Empty replies, `NONE`, echoes,
+each distinct combination of provider, model and resolved variant once, in
+order, with up to 5 seconds per attempt and 15 seconds total after primary
+resolution. Variants have separate cooldowns. Empty replies, `NONE`, echoes,
 content filters, invalid requests and unrecognized errors stop the chain.
+
+A restarting server can report valid models as missing. When no model responds
+and at least one is "not found", Ghost retries the chain after 1, 2 and 4
+seconds within the same 15-second limit. Missing models get their usual cooldown
+only when another model responds; other failures start theirs immediately.
 
 Ghost skips a failing model in the same location for 15 minutes after quota
 exhaustion, 1 minute after rate limiting, 10 minutes after access, missing or
@@ -296,13 +310,15 @@ section also reports focus, keymap mode and the placeholder colour. With
   Attachments without an extmark (image previews, non-image files) cannot be
   detected, so a ghost may appear in those drafts. Disable suggestions with
   `/suggest` when using such attachments.
-- **Renderer integration.** Composer discovery depends on the host renderer
-  hierarchy and its composer identity guard. Placeholder synchronization uses
-  OpenTUI's public pre-render callback; host renderer changes need re-verification.
+- **Renderer integration.** Ghost uses OpenTUI's shared edit-buffer brand to
+  recognize editors across separate copies of OpenTUI. It still requires a
+  single textarea near the prompt footer with the host's `getClipboardText`
+  method. Changes to the host layout or input controls may require updates.
 - **Key fallthrough.** Without an eligible ghost, Tab/Right fall through to
   the host. OpenCode V2's default agent-cycle shortcut is Shift+Tab.
 - **Cost.** One generation per debounced completion in the visible, idle session,
-  plus up to four retries on model errors or the configured backup attempts.
+  plus up to four retries on model errors or the configured backup attempts,
+  which can repeat up to three times while no model responds and any is "not found".
   Re-enabling and `/suggest doctor` can make additional calls. Point `model`
   at a cheap or free model.
 - **Privacy controls.** Each attempted fallback provider receives the recent
@@ -319,7 +335,8 @@ section also reports focus, keymap mode and the placeholder colour. With
 - Model resolution uses the session's location and a location-scoped catalog
   cache. Default-model resolution also reads effective agents. The stateless
   endpoint has no location argument; project-only models may fail server-global
-  resolution. Only explicit fallback models can receive a retry.
+  resolution. Only explicit fallback models can receive a request after the
+  primary fails.
 
 With `fallbackModels` omitted or empty:
 

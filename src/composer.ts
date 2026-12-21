@@ -1,3 +1,4 @@
+import { isEditBufferRenderable } from "@opentui/core"
 import type { KeyEvent, KeyHandler, TextareaRenderable } from "@opentui/core"
 
 export function editsComposer(event: { name: string; sequence: string; ctrl: boolean; meta: boolean; option?: boolean; super?: boolean; hyper?: boolean }): boolean {
@@ -27,6 +28,12 @@ export function observeComposerInput(input: KeyHandler, preserve: (event: KeyEve
     input.off("keypress", onKeypress)
     input.off("paste", cancel)
   }
+}
+
+// OpenTUI's Symbol.for brand survives duplicate runtimes where instanceof fails;
+// InputRenderable is the single-line subclass, recognized by its length accessors.
+export function isComposerTextarea(node: unknown): node is TextareaRenderable {
+  return isEditBufferRenderable(node) && "insertText" in node && !("maxLength" in node) && !("minLength" in node)
 }
 
 export type Editor = {

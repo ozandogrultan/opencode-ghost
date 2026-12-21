@@ -297,3 +297,11 @@ describe("generateSuggestion", () => {
     })
   })
 })
+
+test("missing-model memory is isolated per variant", () => {
+  const missing = createMissingModels().at("here")
+  missing.add({ providerID: "a", modelID: "b", variant: "low" })
+  expect(missing.has({ providerID: "a", modelID: "b", variant: "low" })).toBe(true)
+  expect(missing.has({ providerID: "a", modelID: "b", variant: "high" })).toBe(false)
+  expect(missing.has({ providerID: "a", modelID: "b" })).toBe(false)
+})

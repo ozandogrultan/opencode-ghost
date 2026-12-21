@@ -129,3 +129,14 @@ describe("removedOptionKeys", () => {
     expect(resolveOptions({ acceptKeys: ["bogus+z"] }).acceptKeys).toEqual(["tab", "right"])
   })
 })
+
+test("fallback models keep distinct variants and dedupe identical specs", () => {
+  const { fallbackModels } = resolveOptions({ fallbackModels: ["a/b@low", "a/b@high", "a/b@low", "a/b"] })
+  expect(fallbackModels.map((m) => m.variant)).toEqual(["low", "high", undefined])
+  expect(invalidFallbackModels({ fallbackModels: ["a/b@", "a/@", "a/@x"] })).toEqual(["a/b@", "a/@"])
+})
+
+test("/suggest model accepts a variant", () => {
+  expect(parseSuggestCommand("model openai/gpt-6@high")).toEqual({ type: "model", model: "openai/gpt-6@high" })
+  expect(parseSuggestCommand("model openai/gpt-6@")).toEqual({ type: "invalid" })
+})

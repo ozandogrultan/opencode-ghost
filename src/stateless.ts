@@ -1,5 +1,5 @@
 import { isProviderRequestError, modelErrorKind, SuggestionModelError } from "./errors"
-import type { SuggestionModel } from "./text"
+import { modelKey, type SuggestionModel } from "./text"
 
 export type GenerateClient = {
   generate: {
@@ -61,7 +61,7 @@ export function createMissingModels(limit = 32): { at(scope: unknown): MissingMo
   const keys = new Set<string>()
   return {
     at(scope) {
-      const key = (model: SuggestionModel) => JSON.stringify([scope, model.providerID, model.modelID])
+      const key = (model: SuggestionModel) => JSON.stringify([scope, modelKey(model)])
       return {
         has: (model) => keys.has(key(model)),
         add(model) {
