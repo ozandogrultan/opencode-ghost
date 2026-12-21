@@ -13,7 +13,7 @@ import { SuggestionModelError } from "./errors"
 import { createFallbacks } from "./fallback"
 import { isDisabledDirectory } from "./paths"
 import { runGenerationPipeline } from "./pipeline"
-import { createMissingModels, generateOnce, withTimeout } from "./stateless"
+import { createMissingModels, generateOnce, TimeoutError, withTimeout } from "./stateless"
 import { catalogLists, createCatalog, modelKey, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
@@ -21,6 +21,7 @@ type Suggestion = { sessionID: string; text: string }
 
 const DOCTOR_PROMPT = "Reply with OK."
 const DOCTOR_TIMEOUT_MS = 5000
+const LOOKUP_TIMEOUT_MS = 5000
 
 function formatRemaining(ms: number): string {
   const seconds = Math.max(1, Math.ceil(ms / 1000))
@@ -34,7 +35,7 @@ function lookupComposer(marker: Renderable | undefined): ComposerLookup<Textarea
   )
 }
 
-export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.define({
+export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LOOKUP_TIMEOUT_MS) => Plugin.define({
   id: "ghost",
   setup(context) {
     const opts = resolveOptions(context.options)
@@ -153,12 +154,17 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         const session = context.data.session.get(sessionID)
         const location = locationFor(sessionID)
         const explicit = suggestionModel(state.model, opts.model)
-        model = await measure("modelMs", () => explicit
-          ? resolveExplicitModel(context.client, location, signal, explicit, catalog)
-          : resolveSmallModel(context.client, location, signal, session, catalog).catch((error) => {
-            if (!opts.fallbackModels.length || !isNoSmallModel(error)) throw error
-            return undefined
-          }))
+        model = await measure("modelMs", () => withTimeout((current) => explicit
+          ? resolveExplicitModel(context.client, location, current, explicit, catalog)
+          : resolveSmallModel(context.client, location, current, session, catalog), signal, lookupMs).catch((error) => {
+          const timedOut = error instanceof TimeoutError
+          if (signal.aborted || !timedOut && !isNoSmallModel(error)) throw error
+          if (!explicit && !opts.fallbackModels.length) throw error
+          if (timedOut) skips.push("primary model lookup timed out")
+          if (!explicit) return undefined
+          const { literalID: _, ...spec } = explicit
+          return spec
+        }))
         if (signal.aborted) return
         if (!canGenerate(sessionID)) {
           cancelSuggestion()

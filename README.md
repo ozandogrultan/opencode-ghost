@@ -333,6 +333,9 @@ section also reports focus, keymap mode and the placeholder colour. With
 - Generation errors show a warning toast, once per plugin load or since the
   last `/suggest model` change. Message-sync failures have a separate
   once-per-load warning. Aborts and `NONE` replies produce no warning or preview.
+- Looking up the primary model takes at most 5 seconds. After that, Ghost sends
+  a configured model as written, treating any `@` suffix as a variant. Without
+  one, it moves to `fallbackModels` or reports the timeout.
 - Model resolution uses the session's location and a location-scoped catalog
   cache. Default-model resolution also reads effective agents. The stateless
   endpoint has no location argument; project-only models may fail server-global

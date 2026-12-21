@@ -28,6 +28,10 @@ export function pause(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+export class TimeoutError extends Error {
+  override name = "TimeoutError"
+}
+
 export async function withTimeout<T>(
   run: (signal: AbortSignal) => Promise<T>,
   parent: AbortSignal,
@@ -35,7 +39,7 @@ export async function withTimeout<T>(
 ): Promise<T> {
   const controller = new AbortController()
   const signal = AbortSignal.any([parent, controller.signal])
-  const timer = setTimeout(() => controller.abort(new Error("Operation timed out")), ms)
+  const timer = setTimeout(() => controller.abort(new TimeoutError("Operation timed out")), ms)
   let rejectCancelled!: (reason: unknown) => void
   const cancelled = new Promise<never>((_, reject) => { rejectCancelled = reject })
   const onAbort = () => rejectCancelled(signal.reason)
