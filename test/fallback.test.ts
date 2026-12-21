@@ -5,7 +5,7 @@ import { resolveOptions } from "../src/options"
 
 const primary = { providerID: "a", modelID: "small" }
 const backup = { providerID: "b", modelID: "fast" }
-const candidates = [primary, { ...primary, variant: "low" }, backup]
+const candidates = [primary, backup]
 const noop = () => {}
 const allowed = () => true
 
@@ -125,5 +125,103 @@ test("shared deadline and loss of eligibility prevent another attempt", async ()
     if (expired) await expect(result).rejects.toThrow("No suggestion model")
     else expect(await result).toBeUndefined()
     expect(calls).toBe(1)
+  }
+})
+
+test("cooldowns and dedup treat variants as distinct models", async () => {
+  const chain = createFallbacks()
+  const low = { ...primary, variant: "low" }
+  const calls: string[] = []
+  const run = () => chain.generate("here", [primary, low, { ...low }], new AbortController().signal, allowed, async (model) => {
+    calls.push(model.variant ?? "auto")
+    if (!model.variant) throw { status: 429, code: "insufficient_quota" }
+    return "ok"
+  }, noop)
+  expect(await run()).toBe("ok")
+  expect(calls).toEqual(["auto", "low"])
+  calls.length = 0
+  expect(await run()).toBe("ok")
+  expect(calls).toEqual(["low"])
+  chain.resetModel("here", low)
+  expect(chain.snapshot("here").map((s) => s.model.variant)).toEqual([undefined])
+})
+
+test("cooldowns key resolved models, including literal IDs, and reset by the resolved model", async () => {
+  const chain = createFallbacks()
+  const literal = { providerID: "v", modelID: "claude", variant: "2025", literalID: "claude@2025" }
+  const resolved = { providerID: "v", modelID: "claude@2025" }
+  const run = () => chain.generate("here", [literal, resolved], new AbortController().signal, allowed, async () => {
+    throw { status: 429, code: "insufficient_quota" }
+  }, noop, async () => resolved)
+  await expect(run()).rejects.toThrow("No suggestion model available")
+  expect(chain.snapshot("here")).toEqual([{ model: resolved, remainingMs: 900_000 }])
+  chain.resetModel("here", resolved)
+  expect(chain.snapshot("here")).toEqual([])
+})
+
+test("resolution consumes the per-attempt budget, skipping generation and moving to the backup", async () => {
+  let clock = 0
+  const chain = createFallbacks(() => clock, 5000, 15000)
+  const ran: string[] = []
+  const skips: string[] = []
+  const result = await chain.generate("here", [primary, backup], new AbortController().signal, allowed, async (model) => {
+    ran.push(model.modelID)
+    return model.modelID
+  }, (model, reason) => skips.push(model.modelID + ":" + reason), async (candidate) => {
+    if (candidate === primary) clock += 5000
+    return candidate
+  })
+  expect(result).toBe("fast")
+  expect(ran).toEqual(["fast"])
+  expect(skips).toEqual(["small:timeout"])
+})
+
+test("not-found cooldowns wait for another model to respond", async () => {
+  const missing = { _tag: "ModelNotFoundError" }
+  for (const [outcome, cooled] of [["missing", 0], ["ok", 1], ["rate limited", 1], ["fatal", 0]] as const) {
+    const chain = createFallbacks()
+    let calls = 0
+    await chain.generate("here", [primary, backup], new AbortController().signal, allowed, async (model) => {
+      calls++
+      if (model === primary || outcome === "missing") throw missing
+      if (outcome === "rate limited") throw { status: 429 }
+      if (outcome === "fatal") throw new Error("bad request")
+      return "ok"
+    }, noop, undefined, [1, 1]).catch(() => undefined)
+    expect(calls).toBe({ missing: 6, ok: 2, "rate limited": 4, fatal: 2 }[outcome])
+    expect(chain.snapshot("here")).toHaveLength(cooled)
+  }
+})
+
+test("startup retries stop on abort and never outlast the total budget", async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const run = async () => {
+    calls++
+    throw { _tag: "ModelNotFoundError" }
+  }
+  const pending = createFallbacks().generate("here", [primary], controller.signal, allowed, run, noop, undefined, [10_000])
+  await new Promise((done) => setTimeout(done, 5))
+  controller.abort()
+  expect(await pending).toBeUndefined()
+  expect(calls).toBe(1)
+  await expect(createFallbacks(Date.now, 5000, 50).generate("here", [primary], new AbortController().signal, allowed, run, noop, undefined, [50]))
+    .rejects.toThrow("No suggestion model")
+  expect(calls).toBe(2)
+})
+
+test("a missing model is retried when another fails transiently during startup", async () => {
+  for (const failure of [{ status: 401 }, { status: 503 }]) {
+    const chain = createFallbacks()
+    const calls: string[] = []
+    const result = await chain.generate("here", [primary, backup], new AbortController().signal, allowed, async (model) => {
+      calls.push(model.providerID)
+      if (model === backup) throw failure
+      if (calls.length <= 2) throw { _tag: "ModelNotFoundError" }
+      return "ok"
+    }, noop, undefined, [1, 1])
+    expect(result).toBe("ok")
+    expect(calls).toEqual([primary.providerID, backup.providerID, primary.providerID])
+    expect(chain.snapshot("here").map(({ model }) => model)).toEqual([backup])
   }
 })

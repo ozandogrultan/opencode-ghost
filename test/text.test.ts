@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { clip, clipTail, isEcho, isNone, normalize, parseModel } from "../src/text"
+import { clip, clipTail, isEcho, isNone, modelKey, normalize, parseModel, resolveExplicitModel } from "../src/text"
 
 describe("parseModel", () => {
   test("parses provider/model", () => {
@@ -122,5 +122,39 @@ describe("normalize", () => {
     expect(normalize("NONEXISTENT file handling", 100)).toBe("NONEXISTENT file handling")
     expect(normalize("None of the tests pass, fix them", 100)).toBe("None of the tests pass, fix them")
     expect(isNone("NONE_ENTITY")).toBe(false)
+  })
+})
+
+describe("parseModel variants", () => {
+  test("splits a trailing @variant and keeps the literal ID for resolution", () => {
+    expect(parseModel("openai/gpt-6@high")).toEqual({ providerID: "openai", modelID: "gpt-6", variant: "high", literalID: "gpt-6@high" })
+    expect(parseModel("v/claude@2025@low")).toEqual({ providerID: "v", modelID: "claude@2025", variant: "low", literalID: "claude@2025@low" })
+  })
+  test("rejects empty parts and ignores suffixes containing a slash", () => {
+    expect(parseModel("a/b@")).toBeUndefined()
+    expect(parseModel("a/@")).toBeUndefined()
+    expect(parseModel("a/@x")).toEqual({ providerID: "a", modelID: "@x" })
+    expect(parseModel("a/@x@low")).toEqual({ providerID: "a", modelID: "@x", variant: "low", literalID: "@x@low" })
+    expect(parseModel("a/b@c/d")).toEqual({ providerID: "a", modelID: "b@c/d" })
+  })
+  test("keys distinguish variants", () => {
+    expect(modelKey({ providerID: "a", modelID: "b" })).not.toBe(modelKey({ providerID: "a", modelID: "b", variant: "x" }))
+    expect(modelKey(parseModel("a/b@x")!)).toBe(modelKey({ providerID: "a", modelID: "b", variant: "x" }))
+  })
+})
+
+describe("resolveExplicitModel with @", () => {
+  const info = (id: string, variants: string[] = []) => ({ providerID: "v", id, enabled: true, variants: variants.map((id) => ({ id })) })
+  const api = (...models: unknown[]) => ({ model: { list: async () => ({ data: models }), default: async () => ({ data: undefined }) } }) as never
+  const run = (models: unknown[], spec: string) =>
+    resolveExplicitModel(api(...models), {} as never, new AbortController().signal, parseModel(spec)!)
+  test("prefers a real catalog ID containing @", async () => {
+    expect(await run([info("claude@2025"), info("claude")], "v/claude@2025")).toEqual({ providerID: "v", modelID: "claude@2025" })
+  })
+  test("uses the variant when only the base model exists", async () => {
+    expect(await run([info("claude", ["low", "high"])], "v/claude@high")).toEqual({ providerID: "v", modelID: "claude", variant: "high" })
+  })
+  test("falls back to the variant reading when the catalog is unavailable", async () => {
+    expect(await run([], "v/claude@high")).toEqual({ providerID: "v", modelID: "claude", variant: "high" })
   })
 })

@@ -1,6 +1,7 @@
 import type { LocationRef, ModelInfo, OpenCodeClient } from "@opencode/client"
 
-export type SuggestionModel = { providerID: string; modelID: string; variant?: string }
+/** `literalID` is set when `modelID@variant` could also be a real catalog model ID; resolution picks one. */
+export type SuggestionModel = { providerID: string; modelID: string; variant?: string; literalID?: string }
 
 export const NO_SMALL_MODEL = "No default small model available; set /suggest model provider/model"
 
@@ -132,13 +133,20 @@ export async function resolveExplicitModel(
   catalog: Catalog = directCatalog(client),
 ): Promise<SuggestionModel | undefined> {
   if (signal.aborted) return undefined
-  if (model.variant) return model
+  const { literalID, ...spec } = model
+  if (spec.variant && !literalID) return spec
   try {
     const listed = await catalog.list(location, signal)
     if (signal.aborted) return undefined
-    return withLowEffortVariant(model, listed.models.find((info) => info.providerID === model.providerID && info.id === model.modelID))
+    const find = (id: string) => listed.models.find((info) => info.providerID === spec.providerID && info.id === id)
+    if (literalID) {
+      const literal = find(literalID)
+      if (literal) return withLowEffortVariant({ providerID: spec.providerID, modelID: literalID }, literal)
+      return spec
+    }
+    return withLowEffortVariant(spec, find(spec.modelID))
   } catch {
-    return signal.aborted ? undefined : model
+    return signal.aborted ? undefined : spec
   }
 }
 
@@ -165,11 +173,25 @@ function isTextModel(model: ModelInfo) {
   return text(model.capabilities.input) && text(model.capabilities.output)
 }
 
-export function parseModel(spec: string | undefined): { providerID: string; modelID: string } | undefined {
+/** Parses `provider/model[@variant]`; a trailing `@suffix` is a variant unless it contains `/` or starts the model ID. */
+export function parseModel(spec: string | undefined): SuggestionModel | undefined {
   if (!spec || /\s/.test(spec)) return undefined
   const index = spec.indexOf("/")
   if (index <= 0 || index === spec.length - 1) return undefined
-  return { providerID: spec.slice(0, index), modelID: spec.slice(index + 1) }
+  const providerID = spec.slice(0, index)
+  const rest = spec.slice(index + 1)
+  const at = rest.lastIndexOf("@")
+  if (at < 0) return { providerID, modelID: rest }
+  const variant = rest.slice(at + 1)
+  if (variant.includes("/")) return { providerID, modelID: rest }
+  if (!variant) return undefined
+  if (at === 0) return { providerID, modelID: rest }
+  return { providerID, modelID: rest.slice(0, at), variant, literalID: rest }
+}
+
+/** Identity for dedup, cooldown and missing-model memory; automatic and explicit variants differ. */
+export function modelKey(model: SuggestionModel): string {
+  return JSON.stringify([model.providerID, model.modelID, model.variant ?? null])
 }
 
 const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined

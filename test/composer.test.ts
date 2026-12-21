@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
 import { InternalKeyHandler, KeyEvent, type KeyHandler } from "@opentui/core"
-import { canonicalKey, isValidKey, removesOnly, composerAction, composerBlocker, editsComposer, keyName, locateComposerEditor, observeComposerInput, type Editor, type EditorNode } from "../src/composer"
+import { BoxRenderable, InputRenderable, TextareaRenderable } from "@opentui/core"
+import { createTestRenderer } from "@opentui/core/testing"
+import { canonicalKey, isValidKey, removesOnly, composerAction, composerBlocker, editsComposer, keyName, locateComposerEditor, observeComposerInput, isComposerTextarea, type Editor, type EditorNode } from "../src/composer"
 import { createLifecycle } from "../src/lifecycle"
 
 test("input cancellation runs before consuming keymap listeners, aborts active generation and cleans up", async () => {
@@ -236,4 +238,44 @@ test("editsComposer treats multi-code-point text as an edit and keeps keys and e
   expect(editsComposer(key("", ""))).toBe(false)
   expect(editsComposer(key("a", "a", { meta: true }))).toBe(false)
   expect(editsComposer(key("a", "\u0001", { ctrl: true }))).toBe(false)
+})
+
+test("isComposerTextarea matches real textareas and duplicate-runtime brands but not inputs", async () => {
+  const setup = await createTestRenderer({ width: 40, height: 6 })
+  try {
+    const textarea = new TextareaRenderable(setup.renderer, { id: "t" })
+    const input = new InputRenderable(setup.renderer, { id: "i" })
+    expect(isComposerTextarea(textarea)).toBe(true)
+    expect(isComposerTextarea(input)).toBe(false)
+    expect(isComposerTextarea(new BoxRenderable(setup.renderer, { id: "b" }))).toBe(false)
+    const brand = Symbol.for("@opentui/core/EditBufferRenderable")
+    expect(isComposerTextarea({ [brand]: true, insertText() {} })).toBe(true)
+    expect(isComposerTextarea({ insertText() {} })).toBe(false)
+    expect(isComposerTextarea({ [brand]: true })).toBe(false)
+    expect(isComposerTextarea(null)).toBe(false)
+  } finally {
+    setup.renderer.destroy()
+  }
+})
+
+test("a textarea without getClipboardText still counts toward marker-ancestor ambiguity", async () => {
+  const setup = await createTestRenderer({ width: 40, height: 6 })
+  try {
+    const root = new BoxRenderable(setup.renderer, { id: "root" })
+    const host = new TextareaRenderable(setup.renderer, { id: "host" })
+    const other = new TextareaRenderable(setup.renderer, { id: "other" })
+    const marker = new BoxRenderable(setup.renderer, { id: "marker" })
+    root.add(marker)
+    root.add(host)
+    root.add(other)
+    setup.renderer.root.add(root)
+    const hasClipboard = (editor: TextareaRenderable) => editor === host
+    const lookup = locateComposerEditor(marker as unknown as EditorNode, (n): n is TextareaRenderable & EditorNode => isComposerTextarea(n), hasClipboard as never)
+    expect(lookup.editor).toBeUndefined()
+    expect(lookup.reason).toBe("2 editors share the marker ancestor")
+    root.remove(other)
+    expect(locateComposerEditor(marker as unknown as EditorNode, (n): n is TextareaRenderable & EditorNode => isComposerTextarea(n), hasClipboard as never).editor).toBe(host as never)
+  } finally {
+    setup.renderer.destroy()
+  }
 })

@@ -1,6 +1,6 @@
 import { modelLabel } from "./diagnostics"
 import type { createFallbacks } from "./fallback"
-import { generateOnce, generateSuggestion, type GenerateClient, type MissingModels, type ModelListed } from "./stateless"
+import { generateOnce, generateSuggestion, MODEL_UNAVAILABLE_RETRY_MS, type GenerateClient, type MissingModels, type ModelListed } from "./stateless"
 import type { SuggestionModel } from "./text"
 
 export type PipelineResult = {
@@ -47,15 +47,16 @@ export async function runGenerationPipeline(options: PipelineOptions): Promise<P
       candidates,
       signal,
       allowed,
-      async (candidate, current) => {
-        const resolved = candidate === primary ? primary : await options.resolveCandidate(candidate, current)
-        if (!resolved || current.aborted || !allowed()) return
+      async (resolved, current) => {
         model = resolved
         return (await generateOnce(client, prompt, resolved, current)).text
       },
       (candidate, reason) => {
-        if (skips.length < 10) skips.push(`${modelLabel(candidate)}: ${reason}`)
+        const skip = `${modelLabel(candidate)}: ${reason}`
+        if (skips.length < 10 && !skips.includes(skip)) skips.push(skip)
       },
+      (candidate, current) => candidate === primary ? Promise.resolve(primary) : options.resolveCandidate(candidate, current),
+      options.retryDelays ?? MODEL_UNAVAILABLE_RETRY_MS,
     )
     return { raw, model, skips }
   } catch (failure) {

@@ -1,4 +1,4 @@
-import { parseModel, type SuggestionModel } from "./text"
+import { modelKey, parseModel, type SuggestionModel } from "./text"
 import { canonicalKey, isValidKey } from "./composer"
 import { parseDisabledPaths } from "./paths"
 
@@ -82,7 +82,7 @@ function parseFallbackModels(value: unknown): { models: SuggestionModel[]; inval
       invalid.push(label || `fallbackModels[${index}]`)
       continue
     }
-    const key = JSON.stringify(model)
+    const key = modelKey(model)
     if (!seen.has(key)) {
       seen.add(key)
       models.push(model)

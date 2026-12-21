@@ -1,9 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui"
-import { TextareaRenderable, InputRenderable, type BoxRenderable, type Renderable } from "@opentui/core"
+import { type TextareaRenderable, type BoxRenderable, type Renderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createRoot, createSignal, on, onCleanup } from "solid-js"
-import { composerAction, composerBlocker, isEmptyComposer, keyName, locateComposerEditor, observeComposerInput, removesOnly, type ComposerLookup } from "./composer"
+import { composerAction, composerBlocker, isComposerTextarea, isEmptyComposer, keyName, locateComposerEditor, observeComposerInput, removesOnly, type ComposerLookup } from "./composer"
 import { createDiagnostics, errorDetail, formatDiagnostic, formatDiagnostics, modelLabel, type DiagnosticEntry, type StageTimings } from "./diagnostics"
 import { createLifecycle } from "./lifecycle"
 import { acceptCommand, acceptShortcuts, ghostBaseLayer, ghostSuggestLayer } from "./keymap"
@@ -14,7 +14,7 @@ import { createFallbacks } from "./fallback"
 import { isDisabledDirectory } from "./paths"
 import { runGenerationPipeline } from "./pipeline"
 import { createMissingModels, generateOnce, withTimeout } from "./stateless"
-import { catalogLists, createCatalog, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
+import { catalogLists, createCatalog, modelKey, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
 type Suggestion = { sessionID: string; text: string }
@@ -29,7 +29,7 @@ function formatRemaining(ms: number): string {
 
 function lookupComposer(marker: Renderable | undefined): ComposerLookup<TextareaRenderable> {
   return locateComposerEditor(marker,
-    (node): node is TextareaRenderable => node instanceof TextareaRenderable && !(node instanceof InputRenderable),
+    isComposerTextarea,
     (editor) => typeof (editor as unknown as { getClipboardText?: unknown }).getClipboardText === "function",
   )
 }
@@ -424,42 +424,35 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
       const lines = ["Minimal check; no conversation transcript is sent."]
       const location = locationFor(sessionID)
       const seen = new Set<string>()
-      const candidates: { model: SuggestionModel; role: "primary" | "fallback" }[] = []
-      const add = (model: SuggestionModel, role: "primary" | "fallback") => {
-        const key = JSON.stringify([model.providerID, model.modelID])
-        if (seen.has(key)) return
-        seen.add(key)
-        candidates.push({ model, role })
-      }
-      try {
-        const primary = await withTimeout((current) => explicit
-          ? resolveExplicitModel(context.client, location, current, explicit, catalog)
-          : resolveSmallModel(context.client, location, current, context.data.session.get(sessionID), catalog), signal, DOCTOR_TIMEOUT_MS)
-        if (primary) add(primary, "primary")
-        else lines.push(explicit ? "primary: not available in the model catalog" : "primary: no default small model resolved")
-      } catch (error) {
-        if (signal.aborted) return []
-        lines.push(`primary: ${errorDetail(error)}`)
-      }
-      for (const candidate of opts.fallbackModels) add(candidate, "fallback")
-      for (const [index, candidate] of candidates.entries()) {
-        if (signal.aborted) return []
-        const started = Date.now()
+      const specs = [{ spec: explicit, role: "primary" as const }, ...opts.fallbackModels.map((spec) => ({ spec, role: "fallback" as const }))]
+      let count = 0
+      const allowed = () => isCurrentSession(sessionID) && !isDisabledSession(sessionID)
+      const stop = () => isDisabledSession(sessionID) ? ["Suggestions are disabled for this directory."] : []
+      for (const { spec, role } of specs) {
+        if (signal.aborted || !allowed()) return stop()
+        const name = role === "primary" ? "primary" : `${modelLabel(spec!)} (fallback)`
+        let resolved: SuggestionModel | undefined
+        let label = ""
+        let started = 0
         try {
-          const result = await withTimeout(async (current) => {
-            const resolved = candidate.role === "primary"
-              ? candidate.model
-              : await resolveExplicitModel(context.client, location, current, candidate.model, catalog)
-            if (!resolved) throw new Error("model is not available in the catalog")
-            const { text } = await generateOnce(context.client, DOCTOR_PROMPT, resolved, current)
-            return { model: resolved, text }
+          const text = await withTimeout(async (current) => {
+            resolved = spec
+              ? await resolveExplicitModel(context.client, location, current, spec, catalog)
+              : await resolveSmallModel(context.client, location, current, context.data.session.get(sessionID), catalog)
+            if (!resolved || current.aborted || !allowed() || seen.has(modelKey(resolved))) return undefined
+            seen.add(modelKey(resolved))
+            label = `${++count}. ${modelLabel(resolved)} (${role})`
+            started = Date.now()
+            return (await generateOnce(context.client, DOCTOR_PROMPT, resolved, current)).text ?? ""
           }, signal, DOCTOR_TIMEOUT_MS)
-          fallbacks.resetModel(location, result.model)
-          const empty = !result.text?.trim()
-          lines.push(`${index + 1}. ${modelLabel(result.model)} (${candidate.role}): ok${empty ? " (empty response)" : ""} ${Date.now() - started}ms`)
+          if (signal.aborted || !allowed()) return stop()
+          if (!resolved && role === "primary") lines.push(explicit ? "primary: not available in the model catalog" : "primary: no default small model resolved")
+          if (text === undefined) continue
+          fallbacks.resetModel(location, resolved!)
+          lines.push(`${label}: ok${text.trim() ? "" : " (empty response)"} ${Date.now() - started}ms`)
         } catch (error) {
-          if (signal.aborted) return []
-          lines.push(`${index + 1}. ${modelLabel(candidate.model)} (${candidate.role}): failed — ${errorDetail(error)}`)
+          if (signal.aborted || !allowed()) return stop()
+          lines.push(label ? `${label}: failed — ${errorDetail(error)}` : `${name}: ${role === "primary" ? "" : "failed — "}${errorDetail(error)}`)
         }
       }
       return lines
@@ -545,7 +538,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[]) => Plugin.def
         return
       }
       if (command.type === "invalid") {
-        context.ui.toast.show({ message: "Use /suggest, /suggest model provider/model, /suggest model clear, /suggest debug [on|off], /suggest log, /suggest doctor, or /suggest reset", variant: "warning" })
+        context.ui.toast.show({ message: "Use /suggest, /suggest model provider/model[@variant], /suggest model clear, /suggest debug [on|off], /suggest log, /suggest doctor, or /suggest reset", variant: "warning" })
         return
       }
       abortDoctor()
