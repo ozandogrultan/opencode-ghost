@@ -171,10 +171,13 @@ still enforces `maxChars` when normalizing the displayed suggestion.
   cooldowns, the last 20 display changes, and the last 20 generation attempts
   (outcome, model, total and stage latency, length and bounded error detail) in
   a dialog, regardless of debug mode.
-- `/suggest doctor` — send `Reply with OK.` once to the primary and each
-  configured fallback, reporting availability and latency. It sends no
+- `/suggest doctor` — send `Reply with OK.` to the primary and each configured
+  fallback, reporting availability and latency. It retries "not found" and
+  "unavailable" responses with brief backoff (250ms, 500ms, 1s) within a 5s
+  per-model timeout covering model resolution and probe retries, sends no
   conversation transcript, rejects disabled directories, and clears a model's
-  cooldown when the probe succeeds.
+  cooldown and missing-model memory when the probe succeeds (it never records
+  new missing-model entries).
 - `/suggest reset` — clear in-memory cooldowns, missing-model memory and the
   catalog cache without changing the configured model.
 
@@ -243,8 +246,8 @@ after expiry tries the preferred model again. Changing `/suggest model`,
 `/suggest reset`, re-enabling suggestions or unloading clears these in-memory
 cooldowns. `/suggest log` shows fallback order, active cooldowns, skipped
 models, reasons and the model that responded. `/suggest doctor` probes each
-configured model with a minimal prompt and clears the cooldown for successful
-probes.
+configured model with a minimal prompt and clears the cooldown and
+missing-model memory for successful probes.
 
 Use `disabledPaths` to stop all requests in sensitive directories:
 `"disabledPaths": ["~/work/private"]`. Matching directories and their

@@ -13,7 +13,7 @@ import { SuggestionModelError } from "./errors"
 import { createFallbacks } from "./fallback"
 import { isDisabledDirectory } from "./paths"
 import { runGenerationPipeline } from "./pipeline"
-import { createMissingModels, generateOnce, TimeoutError, withTimeout } from "./stateless"
+import { createMissingModels, generateSuggestion, type GenerateClient, TimeoutError, withTimeout } from "./stateless"
 import { catalogLists, createCatalog, modelKey, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
@@ -21,6 +21,7 @@ type Suggestion = { sessionID: string; text: string }
 
 const DOCTOR_PROMPT = "Reply with OK."
 const DOCTOR_TIMEOUT_MS = 5000
+const DOCTOR_RETRY_MS: readonly number[] = [250, 500, 1000]
 const LOOKUP_TIMEOUT_MS = 5000
 
 function formatRemaining(ms: number): string {
@@ -35,7 +36,7 @@ function lookupComposer(marker: Renderable | undefined): ComposerLookup<Textarea
   )
 }
 
-export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LOOKUP_TIMEOUT_MS) => Plugin.define({
+export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LOOKUP_TIMEOUT_MS, doctorRetryDelays: readonly number[] = DOCTOR_RETRY_MS) => Plugin.define({
   id: "ghost",
   setup(context) {
     const opts = resolveOptions(context.options)
@@ -449,7 +450,29 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
             seen.add(modelKey(resolved))
             label = `${++count}. ${modelLabel(resolved)} (${role})`
             started = Date.now()
-            return (await generateOnce(context.client, DOCTOR_PROMPT, resolved, current)).text ?? ""
+            let failed = false
+            let failure: unknown
+            const timed: GenerateClient = {
+              ...context.client,
+              generate: {
+                ...context.client.generate,
+                text: (...args: Parameters<GenerateClient["generate"]["text"]>) => {
+                  started = Date.now()
+                  return context.client.generate.text(...args)
+                },
+              },
+            }
+            const missing = missingModels.at(location)
+            const raw = await generateSuggestion(timed, DOCTOR_PROMPT, resolved, current, {
+              onError: (error) => { failed = true; failure = error },
+              allowed,
+              retryDelays: doctorRetryDelays,
+              listed: (selected, lookupSignal) => catalogLists(catalog, location, selected, lookupSignal),
+              missing: { has: missing.has, delete: missing.delete, add: () => {} },
+            })
+            if (failed) throw failure instanceof SuggestionModelError ? failure.cause : failure
+            if (current.aborted || !allowed()) return undefined
+            return raw ?? ""
           }, signal, DOCTOR_TIMEOUT_MS)
           if (signal.aborted || !allowed()) return stop()
           if (!resolved && role === "primary") lines.push(explicit ? "primary: not available in the model catalog" : "primary: no default small model resolved")
