@@ -390,6 +390,7 @@ opencode's runtime transpiles it.
 - [sesh](https://github.com/ozandogrultan/opencode-sesh) — search, preview, and resume every session across every project.
 - [quill](https://github.com/ozandogrultan/opencode-quill) — local word completion and next-word prediction as you type.
 - [ember](https://github.com/ozandogrultan/opencode-ember) — prices a cold prompt-cache rewrite before you send.
+- [cue](https://github.com/ozandogrultan/opencode-cue) — argument hints for slash commands, as you type.
 
 ## Contributing
 
