@@ -148,8 +148,8 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 | `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
-| `recentMessages` | `number`   | `10`                | How many recent messages feed the suggestion prompt.            |
-| `system`         | `string`   | built-in            | Override the system prompt sent to the suggestion model.        |
+| `recentMessages` | `number`   | `10`                | How many recent messages feed the suggestion prompt. The newest message and your last three are kept first. |
+| `system`         | `string`   | built-in            | Override the system prompt sent to the suggestion model. The transcript may include a `Tool activity:` line. |
 
 `maxChars` is included as a soft character budget in every generation prompt,
 including custom `system` prompts. OpenCode's experimental `generate.text` API
@@ -262,7 +262,11 @@ prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
 ## How it works
 
 - Listens for `session.execution.succeeded`, debounces, and builds a short
-  transcript from the session's recent messages.
+  transcript from the session's recent messages. It adds the names of tools used since
+  your last message and whether each one's latest call failed, never their input or output.
+  Shell commands run inside Code Mode usually show only that they ran, because OpenCode
+  does not record their exit code there; so does a command that exits 1 without output,
+  like `grep` finding nothing.
 - Generates the suggestion statelessly through OpenCode's `generate.text` API —
   no session is created, and the call is cancelled if a newer turn finishes,
   the session is left, suggestions are disabled, or the plugin unloads.

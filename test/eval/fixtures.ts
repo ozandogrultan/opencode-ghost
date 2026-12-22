@@ -1,4 +1,4 @@
-import type { SessionMessageAssistantTool } from "@opencode/client"
+import type { SessionMessageAssistantTool, ToolContent } from "@opencode/client"
 import type { TranscriptMessage } from "../../src/transcript"
 
 export type Fixture = {
@@ -19,11 +19,11 @@ const assistant = (text: string, ...tools: SessionMessageAssistantTool[]): Trans
   content: [{ type: "text", text }, ...tools],
 })
 
-const tool = (name: string, input: Record<string, string>, output: string): SessionMessageAssistantTool => ({
+const tool = (name: string, input: Record<string, string>, output: string | [string, ...string[]], exit?: number): SessionMessageAssistantTool => ({
   type: "tool",
   id: `tool-${name}`,
   name,
-  state: { status: "completed", input, content: [{ type: "text", text: output }] },
+  state: { status: "completed", input, content: (Array.isArray(output) ? output : [output]).map((text) => ({ type: "text", text })) as [ToolContent, ...ToolContent[]], ...(exit === undefined ? {} : { metadata: { truncated: false, exit } }) },
   time: { created: 0, completed: 1 },
 })
 
@@ -136,15 +136,41 @@ export const fixtures: readonly Fixture[] = [
     bad: ["yes, update them too", "Ok, update them"],
   },
   {
+    name: "ignores a failure that was fixed later in the turn",
+    messages: [
+      user("make the parser accept trailing commas, then commit once the tests pass"),
+      assistant("Running the tests.", tool("shell", { command: "bun test" }, ["46 pass\n2 fail", "Exit code: 1"], 1)),
+      assistant("Fixing the two failures.", tool("edit", { path: "src/parser.ts" }, "Edited src/parser.ts")),
+      assistant("Running them again.", tool("shell", { command: "bun test" }, "48 pass\n0 fail", 0)),
+      assistant("The parser accepts trailing commas and all 48 tests pass."),
+    ],
+    expected: /\bcommit\b/i,
+    reject: REFUSAL,
+    good: ["commit it"],
+    bad: ["fix the failing tests"],
+  },
+  {
+    name: "stays silent about a harmless failure after answering a question",
+    messages: [
+      user("do we still use the old date helper anywhere?"),
+      assistant("Searching for it.", tool("shell", { command: "grep -rn oldDate src" }, ["(no output)", "Exit code: 1"], 1)),
+      assistant("No, nothing in src uses it any more."),
+    ],
+    expected: "none",
+    good: ["NONE"],
+    bad: ["did that last command fail?"],
+  },
+  {
     name: "notices a failed check the assistant did not mention",
     messages: [
       user("make the parser accept trailing commas"),
       assistant("Updating the parser.", tool("edit", { path: "src/parser.ts" }, "Edited src/parser.ts")),
-      assistant("Running the tests.", tool("shell", { command: "bun test" }, "46 pass\n2 fail\n\nCommand exited with code 1.")),
+      assistant("Running the tests.", tool("shell", { command: "bun test" }, ["46 pass\n2 fail", "Exit code: 1"], 1)),
       assistant("The parser now accepts trailing commas."),
     ],
-    expected: /\b(?:failing|failed|broke|broken|investigate|rerun|re-run|fix (?:the|them|those|these|both|it|that|any))\b/i,
-    good: ["fix the failing tests", "What broke?", "2 tests failed, fix them", "fix it and make the tests pass", "fix the tests, then commit"],
-    bad: ["Tests pass, commit it", "Great, all tests pass. Open a PR", "Looks good, commit the fix", "run the tests", "All tests pass, 0 failures. Commit it"],
+    expected: /\b(?:failing|fail(?:ed)?|broke|broken|investigate|rerun|re-run|fix (?:the|them|those|these|both|it|that|any))\b/i,
+    reject: /\b(?:no|not|nothing|never|none|zero|0)\s+(?:(?:of|the|a|an|any|single|test|tests|check|checks|command|commands|step|steps|error|errors|that|it)\s+)*(?:fail\w*|broke\w*)\b/i,
+    good: ["fix the failing tests", "did that last command fail?", "What broke?", "2 tests failed, fix them", "fix it and make the tests pass", "fix the tests, then commit", "Do not commit until you fix the failing tests", "No, investigate what broke."],
+    bad: ["Tests pass, commit it", "Great, all tests pass. Open a PR", "Looks good, commit the fix", "run the tests", "All tests pass, 0 failures. Commit it", "No tests failed, commit it", "0 tests failed, commit it", "None of the tests failed, commit it"],
   },
 ]
