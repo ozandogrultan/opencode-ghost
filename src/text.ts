@@ -209,11 +209,6 @@ function graphemes(text: string): string[] {
   return segmenter ? Array.from(segmenter.segment(text), (part) => part.segment) : [...text]
 }
 
-export function clipCodePointsTail(text: string, max: number): string {
-  const points = [...text]
-  return points.length <= max ? text : points.slice(points.length - max).join("")
-}
-
 export function collapse(text: string): string {
   return text.replace(/\s+/g, " ").trim()
 }

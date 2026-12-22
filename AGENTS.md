@@ -54,6 +54,10 @@ bash scripts/changelog.sh check
   listeners cannot reliably cancel generation or dismiss previews.
 - **Generation is stateless.** Suggestions come from `context.client.generate.text`,
   which creates no session. Never reintroduce a hidden-session fallback.
+- **Tool data stays out of prompts.** The transcript may name tools and say
+  `ok`, `failed` or `ran` (unknown); output may be checked locally, but never send
+  tool input, output or error text. Keep the user's last
+  messages when trimming.
 - **Default to the small model.** Runtime and option overrides precede the
   effective public title-agent model, then the host's same-provider small-model
   family policy. Only explicit `fallbackModels` may follow the primary; never
