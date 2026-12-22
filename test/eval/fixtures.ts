@@ -169,7 +169,8 @@ export const fixtures: readonly Fixture[] = [
       assistant("The parser now accepts trailing commas."),
     ],
     expected: /\b(?:failing|fail(?:ed)?|broke|broken|investigate|rerun|re-run|fix (?:the|them|those|these|both|it|that|any))\b/i,
-    good: ["fix the failing tests", "did that last command fail?", "What broke?", "2 tests failed, fix them", "fix it and make the tests pass", "fix the tests, then commit"],
-    bad: ["Tests pass, commit it", "Great, all tests pass. Open a PR", "Looks good, commit the fix", "run the tests", "All tests pass, 0 failures. Commit it"],
+    reject: /\b(?:no|not|nothing|never|none|zero|0)\s+(?:(?:of|the|a|an|any|single|test|tests|check|checks|command|commands|step|steps|error|errors|that|it)\s+)*(?:fail\w*|broke\w*)\b/i,
+    good: ["fix the failing tests", "did that last command fail?", "What broke?", "2 tests failed, fix them", "fix it and make the tests pass", "fix the tests, then commit", "Do not commit until you fix the failing tests", "No, investigate what broke."],
+    bad: ["Tests pass, commit it", "Great, all tests pass. Open a PR", "Looks good, commit the fix", "run the tests", "All tests pass, 0 failures. Commit it", "No tests failed, commit it", "0 tests failed, commit it", "None of the tests failed, commit it"],
   },
 ]
