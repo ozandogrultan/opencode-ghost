@@ -1029,8 +1029,10 @@ test("doctor stops before sending when the location becomes disabled mid-check",
   }
 })
 
-test("/suggest doctor retries transient Model not found while the base location catalog warms", async () => {
-  const harness = boot(100, 40, createGhostPlugin([1, 1]))
+const doctorPlugin = () => createGhostPlugin(undefined, undefined, [1, 1])
+
+test("/suggest doctor retries transient Model not found before succeeding", async () => {
+  const harness = boot(100, 40, doctorPlugin())
   let calls = 0
   try {
     harness.clientState.generateText = async () => {
@@ -1046,8 +1048,8 @@ test("/suggest doctor retries transient Model not found while the base location 
   }
 })
 
-test("/suggest doctor reports Model not found after exhausting retries and remembers confirmed absence", async () => {
-  const harness = boot(100, 40, createGhostPlugin([1, 1]), { model: "openai/nope" })
+test("/suggest doctor reports Model not found after exhausting retries without writing missing-model memory", async () => {
+  const harness = boot(100, 40, doctorPlugin(), { model: "openai/nope" })
   let calls = 0
   try {
     harness.clientState.generateText = async () => {
@@ -1059,8 +1061,106 @@ test("/suggest doctor reports Model not found after exhausting retries and remem
     expect(harness.lastAlert()?.message).toContain("1. openai/nope (primary): failed — Model not found: openai/nope")
     calls = 0
     await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(3)
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor success clears missing-model memory written by a failed normal turn", async () => {
+  const harness = boot(100, 40, createGhostPlugin([1, 1], undefined, [1, 1]), { model: "openai/nope" })
+  let calls = 0
+  let ok = false
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      if (ok) return { text: "OK" }
+      throw modelNotFound()
+    }
+    harness.emit("session.execution.succeeded", { id: "miss-1", data: { sessionID: "session-a" } })
+    await tick(80)
+    expect(calls).toBe(3)
+    calls = 0
+    ok = true
+    await harness.dispatchSuggest("doctor")
+    expect(harness.lastAlert()?.message).toContain("1. openai/nope (primary): ok")
+    calls = 0
+    ok = false
+    harness.emit("session.execution.succeeded", { id: "miss-2", data: { sessionID: "session-a" } })
+    await tick(80)
+    expect(calls).toBe(3)
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor exhausting retries on a catalog-listed model reports the server error", async () => {
+  const harness = boot(100, 40, doctorPlugin())
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      throw Object.assign(new Error("Model not found: stub/suggest"), { _tag: "ModelNotFoundError" })
+    }
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(3)
+    expect(harness.lastAlert()?.message).toContain("1. stub/suggest (primary): failed — Model not found: stub/suggest")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor does not retry a first-attempt provider request error", async () => {
+  const harness = boot(100, 40, doctorPlugin())
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      throw { _tag: "ProviderRequestError", message: "bad credentials" }
+    }
+    await harness.dispatchSuggest("doctor")
     expect(calls).toBe(1)
-    expect(harness.lastAlert()?.message).toContain("1. openai/nope (primary): failed — Model not found: openai/nope")
+    expect(harness.lastAlert()?.message).toContain("failed")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor stops retrying when the location becomes disabled during backoff", async () => {
+  const harness = boot(100, 40, createGhostPlugin(undefined, undefined, [60, 60]), { disabledPaths: ["/project/secret"] })
+  let calls = 0
+  try {
+    harness.sessions.get("session-a")!.location = { directory: "/project/open" }
+    harness.clientState.generateText = async () => {
+      calls++
+      throw modelNotFound()
+    }
+    const check = harness.dispatchSuggest("doctor")
+    for (let index = 0; index < 20 && calls === 0; index++) await tick(5)
+    harness.sessions.get("session-a")!.location = { directory: "/project/secret/sub" }
+    await check
+    expect(calls).toBe(1)
+    expect(harness.lastAlert()?.message).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest reset during a doctor backoff pause aborts without another probe or dialog", async () => {
+  const harness = boot(100, 40, createGhostPlugin(undefined, undefined, [60, 60]))
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      throw modelNotFound()
+    }
+    const check = harness.dispatchSuggest("doctor")
+    for (let index = 0; index < 20 && calls === 0; index++) await tick(5)
+    await harness.dispatchSuggest("reset")
+    await check
+    await tick(100)
+    expect(calls).toBe(1)
+    expect(harness.lastAlert()).toBeUndefined()
   } finally {
     harness.unload()
   }
