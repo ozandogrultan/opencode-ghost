@@ -255,6 +255,7 @@ export function normalize(raw: string): string | undefined {
 }
 
 const sentences = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "sentence" }) : undefined
+/** Numbers, initials and abbreviations are not trusted as sentence ends, so some valid cuts are skipped. */
 const FALSE_SENTENCE_END = /(?:(?:^|\s)\d+|(?<!\p{L})(?:\p{L}|dr|mr|mrs|ms|prof|inc|vs))\.$/iu
 
 /** Keeps the whole sentences that fit in `maxChars`, or returns undefined when none do. */
