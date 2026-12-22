@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   createDiagnostics,
+  createUsage,
   DIAGNOSTIC_HISTORY_LIMIT,
   errorDetail,
   MAX_ERROR_DETAIL,
@@ -83,5 +84,23 @@ describe("formatDiagnostics", () => {
   test("handles empty and populated histories", () => {
     expect(formatDiagnostics([])).toBe("No generation attempts recorded yet.")
     expect(formatDiagnostics([{ at: 0, sessionID: "s", outcome: "echo" }])).toContain("echo")
+  })
+})
+
+describe("usage counts", () => {
+  test("reports accepted over shown per model, most recent first", () => {
+    const usage = createUsage()
+    expect(usage.format()).toBe("None shown yet.")
+    usage.count("a/one", "shown")
+    usage.count("b/two", "shown")
+    usage.count("b/two", "accepted")
+    usage.count("a/one", "shown")
+    expect(usage.format()).toBe("a/one 0/2 accepted (0%)\nb/two 1/1 accepted (100%)")
+  })
+
+  test("forgets the least recently used model over the limit", () => {
+    const usage = createUsage(2)
+    for (const model of ["a", "b", "a", "c"]) usage.count(model, "shown")
+    expect(usage.format()).toBe("c 0/1 accepted (0%)\na 0/2 accepted (0%)")
   })
 })

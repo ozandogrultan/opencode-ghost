@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { InternalKeyHandler, RGBA, ScrollBoxRenderable, TextRenderable } from "@opentui/core"
+import { InternalKeyHandler, RGBA, ScrollBoxRenderable, TextRenderable, type TextareaRenderable } from "@opentui/core"
 import { testRender, type JSX } from "@opentui/solid"
 import { createEffect, createRoot, createSignal } from "solid-js"
 import { createStore, produce } from "solid-js/store"
@@ -861,6 +861,51 @@ test("accept layer has no target and its commands are enabled only for an eligib
     const enabled = accept!.enabled as () => boolean
     expect(enabled()).toBe(false)
   } finally {
+    harness.unload()
+  }
+})
+
+test("a suggestion counts as shown once and as accepted when inserted", async () => {
+  const harness = boot()
+  let editor!: TextareaRenderable
+  const claim = harness.slots.claims[0] as { render: (input: object) => JSX.Element }
+  const composer = await testRender(() => (
+    <box>
+      <textarea ref={(node: TextareaRenderable) => { editor = node }} />
+      {claim.render({ sessionID: "session-a", mode: "normal" })}
+    </box>
+  ))
+  const frame = () => harness.frame.callback!(0)
+  const log = async () => {
+    await harness.dispatchSuggest("log")
+    return harness.lastAlert()?.message ?? ""
+  }
+  try {
+    Object.assign(editor, { getClipboardText: () => "" })
+    editor.focus()
+    Object.assign(harness.context.renderer, { currentFocusedEditor: editor })
+    expect(await log()).toContain("None shown yet.")
+
+    harness.emit("session.execution.succeeded", { id: "usage-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    await frame()
+    editor.setText("draft")
+    await frame()
+    editor.setText("")
+    await frame()
+    expect(await log()).toContain("stub/suggest 0/1 accepted (0%)")
+
+    expect(harness.commands.get("ghost.accept.tab")!.run()).not.toBe(false)
+    expect(editor.plainText).toBe("run the new test suite")
+    expect(await log()).toContain("stub/suggest 1/1 accepted (100%)")
+
+    editor.setText("")
+    harness.emit("session.execution.succeeded", { id: "usage-2", data: { sessionID: "session-a" } })
+    await tick(40)
+    await frame()
+    expect(await log()).toContain("stub/suggest 1/2 accepted (50%)")
+  } finally {
+    composer.renderer.destroy()
     harness.unload()
   }
 })

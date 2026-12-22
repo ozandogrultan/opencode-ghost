@@ -298,6 +298,11 @@ ineligible session have no generation entry. `/suggest debug`
 toggles the same data as a toast on each recorded outcome (aborts
 are logged but not toasted). Error details are capped at 300 characters, and the history is not written to disk.
 
+`/suggest log` also counts, per model, how many suggestions were shown and how many
+you accepted since the plugin loaded. A suggestion counts as shown once, even if typing
+hides it and it returns. The counts cover the 20 most recently used models, are kept in
+memory only and are never sent anywhere.
+
 When a generation is `ok` but nothing is visible, `/suggest log` also shows the
 live display state and a bounded history of display changes. Each `shown` or
 `hidden` entry names the reason the placeholder is not applied: no
