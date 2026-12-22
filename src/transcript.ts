@@ -5,6 +5,8 @@ const MAX_TRANSCRIPT_CHARS = 6000
 const MIN_USER_MESSAGES = 3
 const MAX_TOOLS = 8
 const MAX_TOOL_NAME_CHARS = 40
+// Only `execute` wraps nested Code Mode tool calls; other tools' metadata is not tool names.
+const NESTED_TOOL_NAME = /^[A-Za-z][A-Za-z0-9_.:/-]{0,63}$/
 
 type ToolState = { readonly status: string; readonly metadata?: Readonly<Record<string, unknown>>; readonly content?: unknown }
 type Entry = { role: "User" | "Assistant"; text: string }
@@ -74,9 +76,18 @@ function toolActivity(messages: readonly TranscriptMessage[]): string | undefine
     if (message.type !== "assistant" || !("content" in message)) continue
     for (const { type, name, state } of message.content) {
       if (type !== "tool" || !state) continue
-      const nested = Array.isArray(state.metadata?.toolCalls) ? state.metadata.toolCalls.filter(isRecord) : []
-      for (const call of nested) record(call.tool, call.status, call.metadata)
-      if (nested.length === 0 || toolResult(name ?? "", state.status, state.metadata) === "failed") record(name, state.status, state.metadata, state.content)
+      const nested = name === "execute" && Array.isArray(state.metadata?.toolCalls) ? state.metadata.toolCalls.filter(isRecord) : []
+      for (const call of nested) {
+        if (typeof call.tool === "string" && NESTED_TOOL_NAME.test(call.tool)) record(call.tool, call.status, call.metadata)
+      }
+      if (nested.length === 0) {
+        record(name, state.status, state.metadata, state.content)
+      } else if (toolResult(name ?? "", state.status, state.metadata, state.content) === "ok") {
+        // A later successful script run supersedes an earlier script failure.
+        results.delete("execute")
+      } else {
+        record(name, state.status, state.metadata, state.content)
+      }
     }
   }
   if (results.size === 0) return undefined

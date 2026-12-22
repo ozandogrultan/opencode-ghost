@@ -137,6 +137,20 @@ describe("transcript context", () => {
     expect(line.split(", ")).toHaveLength(8)
   })
 
+  test("a later successful script clears an earlier script failure", () => {
+    const failed = tool("execute", "completed", { toolCalls: [], error: true })
+    const recovered = tool("execute", "completed", { toolCalls: [{ tool: "read", status: "completed" }] })
+    expect(activity(user("go"), assistant("failed", failed), assistant("recovered", recovered))).toBe("Tool activity: read ok")
+  })
+
+  test("reads nested tool names only from execute and rejects non-identifiers", () => {
+    const custom = tool("custom", "completed", { toolCalls: [{ tool: "customer@example.com", status: "completed" }] })
+    expect(activity(user("go"), assistant("done", custom))).toBe("Tool activity: custom ok")
+    expect(buildTranscript([user("go"), assistant("done", custom)], 10)).not.toContain("customer@example.com")
+    const execute = tool("execute", "completed", { toolCalls: [{ tool: "customer@example.com", status: "completed" }, { tool: "read", status: "completed" }] })
+    expect(activity(user("go"), assistant("done", execute))).toBe("Tool activity: read ok")
+  })
+
   test("tolerates malformed tool data and unusual names", () => {
     const run = (...tools: object[]) => activity(user("go"), assistant("done", ...tools))
     expect(run(tool("shell", "completed", { exit: 0, signal: null }))).toBe("Tool activity: shell ok")
