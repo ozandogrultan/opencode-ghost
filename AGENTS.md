@@ -26,6 +26,8 @@ before changing behaviour.
 - `assets/` — README logo (`logo.svg`) and square mark (`icon.svg`); wordmark is
   outlined DejaVu Sans Mono Bold paths, no font dependency.
 - `test/` — bun tests (`bun test`); `bunfig.toml` preloads OpenTUI's reactive Solid build.
+- `test/eval/` — synthetic fixtures and the `bun run eval` runner for comparing models
+  and prompts on a running server; makes real model calls, so it stays out of tests and CI.
 - `tests/changelog.sh`, `scripts/changelog.sh` — release bookkeeping.
 - `install.sh` + `scripts/install.mjs` — the bash wrapper resolves targets and
   `scripts/install.mjs` copies the plugin into opencode's config and registers it in
