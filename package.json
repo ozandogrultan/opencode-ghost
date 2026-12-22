@@ -45,6 +45,7 @@
     "test": "bun test && bash tests/changelog.sh",
     "test:unit": "bun test",
     "test:changelog": "bash tests/changelog.sh",
+    "eval": "bun test/eval/run.ts",
     "typecheck": "tsc --noEmit",
     "lint:sh": "for script in install.sh tests/*.sh scripts/*.sh; do bash -n \"$script\" || exit; done && node --check scripts/install.mjs",
     "prepublishOnly": "bun run test && bun run typecheck"

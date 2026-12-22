@@ -14,7 +14,7 @@ import { createFallbacks } from "./fallback"
 import { isDisabledDirectory } from "./paths"
 import { runGenerationPipeline } from "./pipeline"
 import { createMissingModels, generateSuggestion, type GenerateClient, TimeoutError, withTimeout } from "./stateless"
-import { catalogLists, createCatalog, modelKey, fitSentences, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
+import { catalogLists, createCatalog, modelKey, graphemeLength, interpretReply, isNoSmallModel, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
 type Suggestion = { sessionID: string; text: string }
@@ -213,32 +213,9 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
           cancelSuggestion()
           return
         }
-        if (!raw) {
-          noteGeneration({ outcome: "empty", model: label })
-          return
-        }
-        const reply = normalize(raw)
-        if (!reply) {
-          const none = isNone(raw.trim().split(/\r?\n/)[0] ?? "")
-          noteGeneration({ outcome: "empty", model: label, ...(none ? {} : { chars: graphemeLength(raw) }) })
-          return
-        }
-        const clean = fitSentences(reply, opts.maxChars)
-        if (!clean) {
-          noteGeneration({ outcome: "too-long", model: label, chars: graphemeLength(reply) })
-          return
-        }
-        if (isNone(clean)) {
-          noteGeneration({ outcome: "empty", model: label })
-          return
-        }
-        const previous = lastUserText(messages)
-        if (previous && isEcho(clean, previous)) {
-          noteGeneration({ outcome: "echo", model: label, chars: graphemeLength(clean) })
-          return
-        }
-        setSuggestion({ sessionID, text: clean })
-        noteGeneration({ outcome: "ok", model: label, chars: graphemeLength(clean) })
+        const { text, ...outcome } = interpretReply(raw, lastUserText(messages), opts.maxChars)
+        if (text) setSuggestion({ sessionID, text })
+        noteGeneration({ ...outcome, model: label })
       } catch (error) {
         if (signal.aborted) return
         if (syncing) {

@@ -285,3 +285,20 @@ export function isEcho(suggestion: string, previous: string): boolean {
   if (last.length >= 12 && next.includes(last)) return true
   return false
 }
+
+export type ReplyOutcome = { outcome: "ok" | "empty" | "too-long" | "echo"; chars?: number; text?: string }
+
+/** Decides what a raw model reply shows; `text` is set only when there is a suggestion to display. */
+export function interpretReply(raw: string | undefined, previous: string, maxChars: number): ReplyOutcome {
+  if (!raw) return { outcome: "empty" }
+  const reply = normalize(raw)
+  if (!reply) {
+    const none = isNone(raw.trim().split(/\r?\n/)[0] ?? "")
+    return { outcome: "empty", ...(none ? {} : { chars: graphemeLength(raw) }) }
+  }
+  const text = fitSentences(reply, maxChars)
+  if (!text) return { outcome: "too-long", chars: graphemeLength(reply) }
+  if (isNone(text)) return { outcome: "empty" }
+  const chars = graphemeLength(text)
+  return isEcho(text, previous) ? { outcome: "echo", chars } : { outcome: "ok", chars, text }
+}

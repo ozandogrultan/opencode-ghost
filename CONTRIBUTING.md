@@ -26,6 +26,20 @@ bun run lint:sh      # bash -n on every script
 bash scripts/changelog.sh check
 ```
 
+When changing the system prompt, the transcript or reply handling, compare
+suggestions before and after against a running OpenCode server:
+
+```bash
+bun run eval                                  # default small model, 3 runs per fixture
+bun run eval provider/a provider/b@low --runs 5
+bun run eval --system prompt.txt              # try another system prompt
+```
+
+This sends the synthetic conversations in `test/eval/fixtures.ts` to the model,
+which may cost money. It is not part of the test suite or CI. It uses the default
+options, ignores your configured Ghost model and fallbacks, and tries each request
+once with a 15-second limit.
+
 CI also runs ShellCheck at error severity, `npm pack --dry-run`, and commitlint.
 
 ## Guidelines
