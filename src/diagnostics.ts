@@ -86,3 +86,25 @@ export function formatDiagnostics(entries: readonly DiagnosticEntry[]): string {
   if (entries.length === 0) return "No generation attempts recorded yet."
   return entries.map(formatDiagnostic).join("\n")
 }
+
+export const USAGE_MODEL_LIMIT = 20
+
+/** Counts how many suggestions each model had shown and accepted, for the most recently used models. */
+export function createUsage(limit = USAGE_MODEL_LIMIT) {
+  const models = new Map<string, { shown: number; accepted: number }>()
+  return {
+    count(model: string, event: "shown" | "accepted") {
+      const entry = models.get(model) ?? { shown: 0, accepted: 0 }
+      entry[event]++
+      models.delete(model)
+      models.set(model, entry)
+      if (models.size > limit) models.delete(models.keys().next().value!)
+    },
+    format(): string {
+      if (models.size === 0) return "None shown yet."
+      return [...models].reverse()
+        .map(([model, { shown, accepted }]) => `${model} ${accepted}/${shown} accepted (${Math.round(accepted / shown * 100)}%)`)
+        .join("\n")
+    },
+  }
+}

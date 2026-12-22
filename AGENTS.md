@@ -73,6 +73,7 @@ bash scripts/changelog.sh check
   display changes in memory, with error details capped at 300 characters.
   `/suggest log` shows fallback order, active cooldowns and both histories in a
   centered, scrollable dialog; `/suggest debug` persists toast verbosity.
+  Shown/accepted counts cover at most 20 models and contain no suggestion text.
   Include reached-stage timings, but never persist diagnostic history.
 - **Direct insertion, no clipboard.** Identify the editor through a session-scoped `prompt.footer`
   marker and public renderer ancestry, checking the host composer's clipboard

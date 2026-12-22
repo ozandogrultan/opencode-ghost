@@ -4,7 +4,7 @@ import { type TextareaRenderable, type BoxRenderable, type Renderable } from "@o
 import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createRoot, createSignal, on, onCleanup } from "solid-js"
 import { composerAction, composerBlocker, isComposerTextarea, isEmptyComposer, keyName, locateComposerEditor, observeComposerInput, removesOnly, type ComposerLookup } from "./composer"
-import { createDiagnostics, errorDetail, formatDiagnostic, formatDiagnostics, modelLabel, type DiagnosticEntry, type StageTimings } from "./diagnostics"
+import { createDiagnostics, createUsage, errorDetail, formatDiagnostic, formatDiagnostics, modelLabel, type DiagnosticEntry, type StageTimings } from "./diagnostics"
 import { createLifecycle } from "./lifecycle"
 import { acceptCommand, acceptShortcuts, ghostBaseLayer, ghostSuggestLayer } from "./keymap"
 import { invalidDisabledPaths, invalidFallbackModels, parseSuggestCommand, removedOptionKeys, resolveOptions, suggestionModel } from "./options"
@@ -17,7 +17,7 @@ import { createMissingModels, generateSuggestion, type GenerateClient, TimeoutEr
 import { catalogLists, createCatalog, modelKey, graphemeLength, interpretReply, isNoSmallModel, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
-type Suggestion = { sessionID: string; text: string }
+type Suggestion = { sessionID: string; text: string; model: string }
 
 const DOCTOR_PROMPT = "Reply with OK."
 const DOCTOR_TIMEOUT_MS = 5000
@@ -214,7 +214,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
           return
         }
         const { text, ...outcome } = interpretReply(raw, lastUserText(messages), opts.maxChars)
-        if (text) setSuggestion({ sessionID, text })
+        if (text) setSuggestion({ sessionID, text, model: modelLabel(model) })
         noteGeneration({ ...outcome, model: label })
       } catch (error) {
         if (signal.aborted) return
@@ -257,6 +257,8 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
     }
 
     const displayLog = createDiagnostics()
+    const usage = createUsage()
+    let counted: Suggestion | undefined
     let lastDisplay: string | undefined
     let frameError: string | undefined
 
@@ -278,10 +280,15 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
 
     const trackDisplay = (current: Suggestion | undefined, view?: ReturnType<typeof inspect>) => {
       if (!current) {
+        counted = undefined
         lastDisplay = undefined
         return
       }
       const status = displayStatus(current, view)
+      if (status === "shown" && counted !== current) {
+        counted = current
+        usage.count(current.model, "shown")
+      }
       if (status === lastDisplay) return
       lastDisplay = status
       const recorded = displayLog.record({
@@ -349,6 +356,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
       const { editor, normal } = getComposer(sessionID)
       if (!inline.visible(editor, current.text) || !isComposerEmpty(sessionID)) return false
       if (!composerAction(editor, () => context.renderer.currentFocusedEditor, context.keymap.mode.current(), normal, canGenerate(sessionID), current.text)) return false
+      usage.count(current.model, "accepted")
       inline.clear()
       setSuggestion(undefined)
       return true
@@ -548,7 +556,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
           `mode ${context.keymap.mode.current()}`,
           `color rgba(${[color.r, color.g, color.b, color.a].map((value) => value.toFixed(2)).join(", ")})`,
         ].join("\n")
-        const message = `${summary}\n\nNow\n${live}\n\nDisplay changes\n${displayLog.list().length ? formatDiagnostics(displayLog.list()) : "None recorded yet."}\n\nGenerations\n${formatDiagnostics(diagnostics.list())}`
+        const message = `${summary}\n\nNow\n${live}\n\nAccepted since the plugin loaded\n${usage.format()}\n\nDisplay changes\n${displayLog.list().length ? formatDiagnostics(displayLog.list()) : "None recorded yet."}\n\nGenerations\n${formatDiagnostics(diagnostics.list())}`
         showTextDialog("Ghost — diagnostics", message)
         return
       }
