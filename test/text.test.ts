@@ -94,7 +94,7 @@ describe("normalize identifiers", () => {
 
 describe("normalize", () => {
   test("treats NONE followed by punctuation or more text as no suggestion", () => {
-    for (const raw of ["NONE", "NONE.", "none", "NONE - done", "NONE: nothing fits", "NONE, thanks", "**NONE**"]) {
+    for (const raw of ["NONE", "NONE.", "none", "NONE - done", "NONE: nothing fits", "NONE, thanks", "**NONE**", "None. The work is done.", "none: nothing is pending", "None - all finished", "None — all finished", "*None.* The work is done.", '"None." The work is done.', "None... all finished"]) {
       expect(normalize(raw)).toBeUndefined()
     }
     expect(normalize("NONE\nrun the tests")).toBeUndefined()
@@ -103,6 +103,8 @@ describe("normalize", () => {
   test("keeps real prompts that merely start with none-like words", () => {
     expect(normalize("NONEXISTENT file handling")).toBe("NONEXISTENT file handling")
     expect(normalize("None of the tests pass, fix them")).toBe("None of the tests pass, fix them")
+    expect(normalize("None, just commit it")).toBe("None, just commit it")
+    expect(normalize("none-blocking findings can wait")).toBe("none-blocking findings can wait")
     expect(isNone("NONE_ENTITY")).toBe(false)
   })
 })

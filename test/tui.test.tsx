@@ -780,18 +780,20 @@ test("overlong replies keep whole sentences or are skipped and logged", async ()
   }
 })
 
-test("an overlong refusal shortened to NONE is logged as empty", async () => {
-  const harness = boot(100, 40, plugin, { maxChars: 20 })
-  try {
-    harness.clientState.generateText = async () => ({ text: "None. The conversation is complete." })
-    harness.emit("session.execution.succeeded", { id: "overlong-none", data: { sessionID: "session-a" } })
-    await tick(30)
-    await harness.dispatchSuggest("log")
-    const log = harness.lastAlert()?.message ?? ""
-    expect(log).toContain("suggestion none")
-    expect(log).toContain("empty stub/suggest")
-  } finally {
-    harness.unload()
+test("overlong refusals are logged as empty before and after shortening", async () => {
+  for (const reply of ["None. The conversation is complete.", "*None.*The conversation is complete."]) {
+    const harness = boot(100, 40, plugin, { maxChars: 20 })
+    try {
+      harness.clientState.generateText = async () => ({ text: reply })
+      harness.emit("session.execution.succeeded", { id: reply, data: { sessionID: "session-a" } })
+      await tick(30)
+      await harness.dispatchSuggest("log")
+      const log = harness.lastAlert()?.message ?? ""
+      expect(log).toContain("suggestion none")
+      expect(log).toContain("empty stub/suggest")
+    } finally {
+      harness.unload()
+    }
   }
 })
 

@@ -233,7 +233,7 @@ export function clipTail(text: string, max: number): string {
 }
 
 export function isNone(text: string): boolean {
-  return /^none\.?$/i.test(text.trim()) || /^[*_`\s]*NONE(?:[\s.,;:!?\-–—*`]|$)/.test(text)
+  return /^none(?:\.?$|[.:;!]+["'”’*_)]*\s|\s+[-–—]\s)/i.test(text.trim()) || /^[*_`\s]*NONE(?:[\s.,;:!?\-–—*`]|$)/.test(text)
 }
 
 export function normalize(raw: string): string | undefined {
