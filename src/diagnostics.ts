@@ -2,7 +2,7 @@ import { clip } from "./text"
 
 export const MAX_ERROR_DETAIL = 300
 
-export type DiagnosticOutcome = "ok" | "empty" | "echo" | "unavailable" | "error" | "aborted" | "shown" | "hidden"
+export type DiagnosticOutcome = "ok" | "empty" | "too-long" | "echo" | "unavailable" | "error" | "aborted" | "shown" | "hidden"
 
 export type StageTimings = { syncMs?: number; modelMs?: number; generationMs?: number }
 
@@ -57,6 +57,7 @@ export function errorDetail(error: unknown): string {
 const OUTCOME_LABELS: Record<DiagnosticOutcome, string> = {
   ok: "ok",
   empty: "empty",
+  "too-long": "too long",
   echo: "echo",
   unavailable: "no model",
   error: "error",

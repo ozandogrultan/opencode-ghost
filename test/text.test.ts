@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { clip, clipTail, isEcho, isNone, modelKey, normalize, parseModel, resolveExplicitModel } from "../src/text"
+import { clip, clipTail, fitSentences, isEcho, isNone, modelKey, normalize, parseModel, resolveExplicitModel } from "../src/text"
 
 describe("parseModel", () => {
   test("parses provider/model", () => {
@@ -41,27 +41,21 @@ describe("clip", () => {
 
 describe("normalize", () => {
   test("takes the first non-empty line", () => {
-    expect(normalize("\n  Yes, go ahead.\nmore", 100)).toBe("Yes, go ahead.")
+    expect(normalize("\n  Yes, go ahead.\nmore")).toBe("Yes, go ahead.")
   })
 
   test("strips wrapping quotes and backticks", () => {
-    expect(normalize('"Run the tests"', 100)).toBe("Run the tests")
-    expect(normalize("`go on`", 100)).toBe("go on")
+    expect(normalize('"Run the tests"')).toBe("Run the tests")
+    expect(normalize("`go on`")).toBe("go on")
   })
 
   test("rejects the no-suggestion token", () => {
-    expect(normalize("NONE", 100)).toBeUndefined()
-    expect(normalize("none.", 100)).toBeUndefined()
+    expect(normalize("NONE")).toBeUndefined()
+    expect(normalize("none.")).toBeUndefined()
   })
 
   test("rejects empty output", () => {
-    expect(normalize("   \n  ", 100)).toBeUndefined()
-  })
-
-  test("truncates to maxChars", () => {
-    const out = normalize("a".repeat(200), 10)
-    expect(out?.length).toBe(10)
-    expect(out?.endsWith("…")).toBe(true)
+    expect(normalize("   \n  ")).toBeUndefined()
   })
 })
 
@@ -85,42 +79,30 @@ describe("isEcho", () => {
 
 describe("normalize identifiers", () => {
   test("keeps underscores and asterisks inside words and globs", () => {
-    expect(normalize("rename user_id to userId in *.ts files", 100)).toBe("rename user_id to userId in *.ts files")
-    expect(normalize("fix __init__.py", 100)).toBe("fix __init__.py")
-    expect(normalize("`snake_case`", 100)).toBe("snake_case")
+    expect(normalize("rename user_id to userId in *.ts files")).toBe("rename user_id to userId in *.ts files")
+    expect(normalize("fix __init__.py")).toBe("fix __init__.py")
+    expect(normalize("`snake_case`")).toBe("snake_case")
   })
 
   test("unwraps bold and the role prefix", () => {
-    expect(normalize("**Run the tests** now", 100)).toBe("Run the tests now")
-    expect(normalize("Next user message: go ahead", 100)).toBe("go ahead")
-    expect(normalize('Next user message: "yes, go ahead"', 100)).toBe("yes, go ahead")
-    expect(normalize('"Next user message: yes, go ahead"', 100)).toBe("yes, go ahead")
-  })
-
-  test("truncates on code points", () => {
-    const out = normalize("😀".repeat(20), 5)
-    expect([...out!]).toEqual([..."😀😀😀😀", "…"])
+    expect(normalize("**Run the tests** now")).toBe("Run the tests now")
+    expect(normalize("Next user message: go ahead")).toBe("go ahead")
+    expect(normalize('Next user message: "yes, go ahead"')).toBe("yes, go ahead")
+    expect(normalize('"Next user message: yes, go ahead"')).toBe("yes, go ahead")
   })
 })
 
 describe("normalize", () => {
-  test("never splits a ZWJ emoji sequence when truncating", () => {
-    const family = "👨‍👩‍👧‍👦"
-    expect(normalize(`ab${family}${family}`, 4)).toBe(`ab${family}${family}`)
-    expect(normalize(`a${family}${family}${family}`, 3)).toBe(`a${family}…`)
-    expect(normalize(`${family}${family}${family}`, 2)).toBe(`${family}…`)
-  })
-
   test("treats NONE followed by punctuation or more text as no suggestion", () => {
     for (const raw of ["NONE", "NONE.", "none", "NONE - done", "NONE: nothing fits", "NONE, thanks", "**NONE**"]) {
-      expect(normalize(raw, 100)).toBeUndefined()
+      expect(normalize(raw)).toBeUndefined()
     }
-    expect(normalize("NONE\nrun the tests", 100)).toBeUndefined()
+    expect(normalize("NONE\nrun the tests")).toBeUndefined()
   })
 
   test("keeps real prompts that merely start with none-like words", () => {
-    expect(normalize("NONEXISTENT file handling", 100)).toBe("NONEXISTENT file handling")
-    expect(normalize("None of the tests pass, fix them", 100)).toBe("None of the tests pass, fix them")
+    expect(normalize("NONEXISTENT file handling")).toBe("NONEXISTENT file handling")
+    expect(normalize("None of the tests pass, fix them")).toBe("None of the tests pass, fix them")
     expect(isNone("NONE_ENTITY")).toBe(false)
   })
 })
@@ -193,5 +175,37 @@ describe("resolveExplicitModel with @", () => {
   })
   test("falls back to the variant reading when the catalog is unavailable", async () => {
     expect(await run([], "v/claude@high")).toEqual({ providerID: "v", modelID: "claude", variant: "high" })
+  })
+})
+
+describe("fitSentences", () => {
+  test("keeps text within the budget, counting graphemes", () => {
+    const family = "👨‍👩‍👧‍👦"
+    expect(fitSentences("run the tests", 13)).toBe("run the tests")
+    expect(fitSentences(`ab${family}${family}`, 4)).toBe(`ab${family}${family}`)
+  })
+
+  test("cuts at the last whole sentence that fits", () => {
+    expect(fitSentences("Yes. Run the tests. Then open the pull request.", 25)).toBe("Yes. Run the tests.")
+    expect(fitSentences("Run the tests. Then open the PR.", 14)).toBe("Run the tests.")
+    expect(fitSentences("はい。テストを実行してください。", 5)).toBe("はい。")
+  })
+
+  test("returns nothing when no whole sentence fits", () => {
+    expect(fitSentences("a".repeat(200), 10)).toBeUndefined()
+    expect(fitSentences("Run the full test suite. Then commit.", 10)).toBeUndefined()
+  })
+
+  test("does not cut at file names, abbreviations or list markers", () => {
+    expect(fitSentences("update src/text.ts and README.md to match", 30)).toBeUndefined()
+    expect(fitSentences("use a runner, e.g. Vitest for all of it", 25)).toBeUndefined()
+    expect(fitSentences("1. Run the whole test suite", 10)).toBeUndefined()
+    for (const text of ["Ask Dr. Smith about it", "Use J. Smith's patch", "Compare with the U.S. Constitution", "Größe z.B. Breite anpassen", "Try Bun vs. Node here", "Am 3. Oktober deployen"]) {
+      expect(fitSentences(text, text.length - 1)).toBeUndefined()
+    }
+    expect(fitSentences("Run the tests. 2. Commit the change", 20)).toBe("Run the tests.")
+    expect(fitSentences("use a runner, i.e. Vitest for all of it", 25)).toBeUndefined()
+    expect(fitSentences("Yes. Go with option A. Then run the tests", 25)).toBe("Yes.")
+    expect(fitSentences("Release v1.6.2. Then update the docs", 20)).toBe("Release v1.6.2.")
   })
 })

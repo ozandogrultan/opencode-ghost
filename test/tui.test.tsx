@@ -760,6 +760,41 @@ test("mid-flight session eligibility loss cancels and logs aborted instead of em
   }
 })
 
+test("overlong replies keep whole sentences or are skipped and logged", async () => {
+  for (const [reply, shown] of [
+    ["Run the tests. Then open the pull request.", true],
+    ["run the tests and then open the pull request", false],
+  ] as const) {
+    const harness = boot(100, 40, plugin, { maxChars: 20 })
+    try {
+      harness.clientState.generateText = async () => ({ text: reply })
+      harness.emit("session.execution.succeeded", { id: `overlong-${shown}`, data: { sessionID: "session-a" } })
+      await tick(30)
+      await harness.dispatchSuggest("log")
+      const log = harness.lastAlert()?.message ?? ""
+      expect(log).toContain(shown ? "retained (14 chars)" : "suggestion none")
+      expect(log.includes(`too long stub/suggest`)).toBe(!shown)
+    } finally {
+      harness.unload()
+    }
+  }
+})
+
+test("an overlong refusal shortened to NONE is logged as empty", async () => {
+  const harness = boot(100, 40, plugin, { maxChars: 20 })
+  try {
+    harness.clientState.generateText = async () => ({ text: "None. The conversation is complete." })
+    harness.emit("session.execution.succeeded", { id: "overlong-none", data: { sessionID: "session-a" } })
+    await tick(30)
+    await harness.dispatchSuggest("log")
+    const log = harness.lastAlert()?.message ?? ""
+    expect(log).toContain("suggestion none")
+    expect(log).toContain("empty stub/suggest")
+  } finally {
+    harness.unload()
+  }
+})
+
 test("NONE replies omit char count on empty diagnostics while whitespace replies retain it", async () => {
   const harness = boot()
   try {

@@ -154,7 +154,8 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 `maxChars` is included as a soft character budget in every generation prompt,
 including custom `system` prompts. OpenCode's experimental `generate.text` API
 has no output-token limit; the model can exceed the requested budget. Ghost
-still enforces `maxChars` when normalizing the displayed suggestion.
+still enforces `maxChars` on the displayed suggestion: a longer reply is shortened
+to the whole sentences that fit, or skipped and logged as `too long` if none do.
 
 ## Commands
 
@@ -230,7 +231,7 @@ default resolves, Ghost starts with the first backup. Each attempted provider
 receives the same recent transcript and may charge for the request. Ghost tries
 each distinct combination of provider, model and resolved variant once, in
 order, with up to 5 seconds per attempt and 15 seconds total after primary
-resolution. Variants have separate cooldowns. Empty replies, `NONE`, echoes,
+resolution. Variants have separate cooldowns. Empty or overlong replies, `NONE`, echoes,
 content filters, invalid requests and unrecognized errors stop the chain.
 
 A restarting server can report valid models as missing. When no model responds
@@ -281,13 +282,13 @@ prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
 ## Debugging
 
 Ghost records generation outcomes in a bounded in-memory history (the last
-20): outcome (`ok`, `empty`, `echo`, `no model`, `error`, `aborted`), the resolved
+20): outcome (`ok`, `empty`, `too long`, `echo`, `no model`, `error`, `aborted`), the resolved
 model with its variant, total latency, message-sync/model-resolution/generation
 stage timings, suggestion length and error detail. Latency excludes the debounce;
 only reached stages are recorded, including failures and cancellations. `/suggest log`
 shows it in a dialog at any time; `aborted` covers attempts cancelled by typing,
 a newer turn, leaving the session, disabling or unload, so a missing suggestion can
-be traced to an empty or `NONE` reply, an echo filter, or a provider
+be traced to an empty or `NONE` reply, an overlong reply, an echo filter, or a provider
 error. Cancelled debounces and runs skipped for lack of conversation text or an
 ineligible session have no generation entry. `/suggest debug`
 toggles the same data as a toast on each recorded outcome (aborts

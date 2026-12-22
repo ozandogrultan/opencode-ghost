@@ -236,7 +236,7 @@ export function isNone(text: string): boolean {
   return /^none\.?$/i.test(text.trim()) || /^[*_`\s]*NONE(?:[\s.,;:!?\-–—*`]|$)/.test(text)
 }
 
-export function normalize(raw: string, maxChars: number): string | undefined {
+export function normalize(raw: string): string | undefined {
   const first = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -251,9 +251,22 @@ export function normalize(raw: string, maxChars: number): string | undefined {
     .replace(/`+/g, "")
     .trim()
   if (!cleaned || isNone(cleaned)) return undefined
-  const points = graphemes(cleaned)
-  if (points.length <= maxChars) return cleaned
-  return points.slice(0, maxChars - 1).join("").trimEnd() + "…"
+  return cleaned
+}
+
+const sentences = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "sentence" }) : undefined
+const FALSE_SENTENCE_END = /(?:(?:^|\s)\d+|(?<!\p{L})(?:\p{L}|dr|mr|mrs|ms|prof|inc|vs))\.$/iu
+
+/** Keeps the whole sentences that fit in `maxChars`, or returns undefined when none do. */
+export function fitSentences(text: string, maxChars: number): string | undefined {
+  if (graphemeLength(text) <= maxChars) return text
+  let fitted: string | undefined
+  for (const { index, segment } of sentences?.segment(text) ?? []) {
+    const kept = text.slice(0, index + segment.length).trimEnd()
+    if (graphemeLength(kept) > maxChars) break
+    if (!FALSE_SENTENCE_END.test(kept)) fitted = kept
+  }
+  return fitted
 }
 
 export function isEcho(suggestion: string, previous: string): boolean {
