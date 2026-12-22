@@ -13,7 +13,7 @@ import { SuggestionModelError } from "./errors"
 import { createFallbacks } from "./fallback"
 import { isDisabledDirectory } from "./paths"
 import { runGenerationPipeline } from "./pipeline"
-import { createMissingModels, generateOnce, TimeoutError, withTimeout } from "./stateless"
+import { createMissingModels, generateSuggestion, TimeoutError, withTimeout } from "./stateless"
 import { catalogLists, createCatalog, modelKey, graphemeLength, isEcho, isNone, isNoSmallModel, normalize, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
 import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
@@ -21,6 +21,7 @@ type Suggestion = { sessionID: string; text: string }
 
 const DOCTOR_PROMPT = "Reply with OK."
 const DOCTOR_TIMEOUT_MS = 5000
+const DOCTOR_RETRY_MS: readonly number[] = [250, 500, 1000]
 const LOOKUP_TIMEOUT_MS = 5000
 
 function formatRemaining(ms: number): string {
@@ -449,7 +450,17 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
             seen.add(modelKey(resolved))
             label = `${++count}. ${modelLabel(resolved)} (${role})`
             started = Date.now()
-            return (await generateOnce(context.client, DOCTOR_PROMPT, resolved, current)).text ?? ""
+            let failure: unknown
+            const raw = await generateSuggestion(context.client, DOCTOR_PROMPT, resolved, current, {
+              onError: (error) => { failure = error },
+              allowed,
+              retryDelays: retryDelays ?? DOCTOR_RETRY_MS,
+              listed: (selected, lookupSignal) => catalogLists(catalog, location, selected, lookupSignal),
+              missing: missingModels.at(location),
+            })
+            if (failure) throw failure instanceof SuggestionModelError ? failure.cause : failure
+            if (current.aborted || !allowed()) return undefined
+            return raw ?? ""
           }, signal, DOCTOR_TIMEOUT_MS)
           if (signal.aborted || !allowed()) return stop()
           if (!resolved && role === "primary") lines.push(explicit ? "primary: not available in the model catalog" : "primary: no default small model resolved")

@@ -1028,3 +1028,40 @@ test("doctor stops before sending when the location becomes disabled mid-check",
     harness.unload()
   }
 })
+
+test("/suggest doctor retries transient Model not found while the base location catalog warms", async () => {
+  const harness = boot(100, 40, createGhostPlugin([1, 1]))
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      if (calls === 1) throw Object.assign(new Error("Model not found: stub/suggest"), { _tag: "ModelNotFoundError" })
+      return { text: "OK" }
+    }
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(2)
+    expect(harness.lastAlert()?.message).toContain("1. stub/suggest (primary): ok")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor reports Model not found after exhausting retries and remembers confirmed absence", async () => {
+  const harness = boot(100, 40, createGhostPlugin([1, 1]), { model: "openai/nope" })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      throw modelNotFound()
+    }
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(3)
+    expect(harness.lastAlert()?.message).toContain("1. openai/nope (primary): failed — Model not found: openai/nope")
+    calls = 0
+    await harness.dispatchSuggest("doctor")
+    expect(calls).toBe(1)
+    expect(harness.lastAlert()?.message).toContain("1. openai/nope (primary): failed — Model not found: openai/nope")
+  } finally {
+    harness.unload()
+  }
+})

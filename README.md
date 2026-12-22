@@ -171,10 +171,12 @@ still enforces `maxChars` when normalizing the displayed suggestion.
   cooldowns, the last 20 display changes, and the last 20 generation attempts
   (outcome, model, total and stage latency, length and bounded error detail) in
   a dialog, regardless of debug mode.
-- `/suggest doctor` — send `Reply with OK.` once to the primary and each
-  configured fallback, reporting availability and latency. It sends no
+- `/suggest doctor` — send `Reply with OK.` to the primary and each configured
+  fallback, reporting availability and latency. It retries transient "not found"
+  and "unavailable" responses briefly (250ms, 500ms, 1s within the 5s probe
+  timeout) when the server's base-config catalog is still loading, sends no
   conversation transcript, rejects disabled directories, and clears a model's
-  cooldown when the probe succeeds.
+  cooldown and missing-model memory when the probe succeeds.
 - `/suggest reset` — clear in-memory cooldowns, missing-model memory and the
   catalog cache without changing the configured model.
 
