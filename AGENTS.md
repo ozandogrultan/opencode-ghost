@@ -2,17 +2,25 @@
 
 ## What this is
 
-An [opencode](https://opencode.ai) **V2 TUI plugin** that suggests your next
-prompt after each turn, rendered as a dimmed inline placeholder in the empty
-composer with `Tab`/`→` to accept, plus `/suggest` commands (`model`, `debug`,
-`log`, `doctor`, `reset`). `README.md` is the user-facing contract — read it
-before changing behaviour.
+An [opencode](https://opencode.ai) **V2 TUI and Desktop plugin** that suggests
+your next prompt after each turn, rendered as a dimmed inline placeholder in the
+empty composer with `Tab`/`→` to accept, plus TUI `/suggest` commands (`model`,
+`debug`, `log`, `doctor`, `reset`). `README.md` is the user-facing contract —
+read it before changing behaviour.
 
 ## Layout
 
-- `src/tui.tsx` — the plugin: `Plugin.define({ id, setup })`, execution hooks,
-  generation, display-state tracking, the pre-render frame callback, the footer
-  marker, the accept keymap, and `/suggest` commands/dialog.
+- `src/tui.tsx` — the TUI plugin: `Plugin.define({ id, setup })`, execution
+  hooks, generation, display-state tracking, the pre-render frame callback, the
+  footer marker, the accept keymap, and `/suggest` commands/dialog.
+- `src/index.ts`, `src/rpc.ts` — server plugin entry and `ghost.generate` RPC
+  contract that let the Desktop window plugin reuse stateless generation.
+- `src/gui/` — Desktop controller and structural host types; `gui/init.ts` and
+  `gui/plugin.toml` are the window entry and manifest; `gui/index.js` is built by
+  `scripts/build-gui.ts` (`bun run build:gui`).
+- `src/keys.ts`, `src/paths-browser.ts` — browser-safe key parsing and path
+  matching shared with the GUI bundle; TUI keeps Node path canonicalization in
+  `src/paths.ts`.
 - `src/options.ts`, `src/paths.ts`, `src/text.ts`, `src/transcript.ts`,
   `src/stateless.ts`, `src/fallback.ts`, `src/pipeline.ts`, `src/composer.ts`,
   `src/lifecycle.ts`, `src/placeholder.ts`, `src/keymap.ts`,
@@ -38,6 +46,7 @@ before changing behaviour.
 
 ```bash
 bun install
+bun run build:gui   # rebuild gui/index.js and sync manifest version
 bun run test        # bun test + changelog tooling
 bun run typecheck   # tsc --noEmit
 bun run lint:sh     # bash -n on the scripts

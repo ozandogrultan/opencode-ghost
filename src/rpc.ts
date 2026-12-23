@@ -1,0 +1,55 @@
+import { Rpc } from "@opencode/plugin"
+
+export type GhostGenerateInput = {
+  prompt: string
+  model: { providerID: string; id: string; variant?: string }
+}
+
+export const GhostGenerateInputSchema = {
+  type: "object",
+  properties: {
+    prompt: { type: "string" },
+    model: {
+      type: "object",
+      properties: {
+        providerID: { type: "string" },
+        id: { type: "string" },
+        variant: { type: "string" },
+      },
+      required: ["providerID", "id"],
+      additionalProperties: false,
+    },
+  },
+  required: ["prompt", "model"],
+  additionalProperties: false,
+} as const
+
+export const GhostRpc = Rpc.define({
+  id: "ghost",
+  methods: {
+    generate: {
+      input: GhostGenerateInputSchema,
+      output: {
+        type: "object",
+        properties: { text: { type: "string" } },
+        required: ["text"],
+        additionalProperties: false,
+      },
+    },
+  },
+  events: {},
+})
+
+export function isGhostGenerateInput(value: unknown): value is GhostGenerateInput {
+  if (!value || typeof value !== "object") return false
+  const input = value as Record<string, unknown>
+  if (typeof input.prompt !== "string") return false
+  const model = input.model
+  if (!model || typeof model !== "object") return false
+  const modelRecord = model as Record<string, unknown>
+  return (
+    typeof modelRecord.providerID === "string" &&
+    typeof modelRecord.id === "string" &&
+    (modelRecord.variant === undefined || typeof modelRecord.variant === "string")
+  )
+}

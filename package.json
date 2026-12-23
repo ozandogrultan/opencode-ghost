@@ -1,7 +1,7 @@
 {
   "name": "opencode-ghost",
   "version": "1.7.0",
-  "description": "OpenCode ghost text autosuggest: suggests your next message as dimmed inline ghost text in the empty TUI composer, accepted with Tab or Right arrow.",
+  "description": "OpenCode ghost text autosuggest for the TUI and OpenCode Desktop: suggests your next message as dimmed inline ghost text in the empty composer, accepted with Tab or Right arrow.",
   "type": "module",
   "license": "MIT",
   "author": "Ozan Dogrultan",
@@ -22,13 +22,17 @@
     "prompt",
     "suggestion",
     "next-prompt",
-    "opencode-tui"
+    "opencode-tui",
+    "opencode-desktop"
   ],
   "exports": {
-    "./tui": "./src/tui.tsx"
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
+    "gui",
     "CHANGELOG.md",
     "LICENSE",
     "README.md"
@@ -46,9 +50,11 @@
     "test:unit": "bun test",
     "test:changelog": "bash tests/changelog.sh",
     "eval": "bun test/eval/run.ts",
+    "build": "bun run build:gui",
+    "build:gui": "bun scripts/build-gui.ts",
     "typecheck": "tsc --noEmit",
-    "lint:sh": "for script in install.sh tests/*.sh scripts/*.sh; do bash -n \"$script\" || exit; done && node --check scripts/install.mjs",
-    "prepublishOnly": "bun run test && bun run typecheck"
+    "lint:sh": "for script in install.sh tests/*.sh scripts/*.sh; do bash -n \"$script\" || exit; done && node --check scripts/install.mjs && node --check scripts/build-gui.ts",
+    "prepublishOnly": "bun run test && bun run typecheck && bun run build:gui"
   },
   "dependencies": {
     "@opentui/core": "^0.9.7",

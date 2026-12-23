@@ -1,6 +1,8 @@
 import { modelKey, parseModel, type SuggestionModel } from "./text"
-import { canonicalKey, isValidKey } from "./composer"
-import { parseDisabledPaths } from "./paths"
+import { canonicalKey, isValidKey } from "./keys"
+import { parseDisabledPaths as parseBrowserDisabledPaths } from "./paths-browser"
+
+export type DisabledPathParser = (value: unknown) => { paths: string[]; invalid: string[] }
 
 export type GhostOptions = {
   enabled?: boolean
@@ -100,11 +102,17 @@ export function invalidFallbackModels(options: Readonly<Record<string, unknown>>
   return parseFallbackModels((options as GhostOptions | undefined)?.fallbackModels).invalid
 }
 
-export function invalidDisabledPaths(options: Readonly<Record<string, unknown>> | undefined): string[] {
+export function invalidDisabledPaths(
+  options: Readonly<Record<string, unknown>> | undefined,
+  parseDisabledPaths: DisabledPathParser = parseBrowserDisabledPaths,
+): string[] {
   return parseDisabledPaths((options as GhostOptions | undefined)?.disabledPaths).invalid
 }
 
-export function resolveOptions(options: Readonly<Record<string, unknown>> | undefined): ResolvedOptions {
+export function resolveOptions(
+  options: Readonly<Record<string, unknown>> | undefined,
+  parseDisabledPaths: DisabledPathParser = parseBrowserDisabledPaths,
+): ResolvedOptions {
   const input = (options ?? {}) as GhostOptions
   const maxChars = input.maxChars
   const idleDelayMs = input.idleDelayMs

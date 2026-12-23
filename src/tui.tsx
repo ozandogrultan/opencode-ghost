@@ -11,7 +11,7 @@ import { invalidDisabledPaths, invalidFallbackModels, parseSuggestCommand, remov
 import { createInlinePlaceholder, dimPlaceholderColor } from "./placeholder"
 import { SuggestionModelError } from "./errors"
 import { createFallbacks } from "./fallback"
-import { isDisabledDirectory } from "./paths"
+import { isDisabledDirectory, parseDisabledPaths } from "./paths"
 import { runGenerationPipeline } from "./pipeline"
 import { createMissingModels, generateSuggestion, type GenerateClient, TimeoutError, withTimeout } from "./stateless"
 import { catalogLists, createCatalog, modelKey, graphemeLength, interpretReply, isNoSmallModel, resolveExplicitModel, resolveSmallModel, type SuggestionModel } from "./text"
@@ -39,7 +39,7 @@ function lookupComposer(marker: Renderable | undefined): ComposerLookup<Textarea
 export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LOOKUP_TIMEOUT_MS, doctorRetryDelays: readonly number[] = DOCTOR_RETRY_MS) => Plugin.define({
   id: "ghost",
   setup(context) {
-    const opts = resolveOptions(context.options)
+    const opts = resolveOptions(context.options, parseDisabledPaths)
 
     const removed = removedOptionKeys(context.options)
     if (removed.length > 0) {
@@ -57,7 +57,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
         variant: "warning",
       })
     }
-    const invalidPaths = invalidDisabledPaths(context.options)
+    const invalidPaths = invalidDisabledPaths(context.options, parseDisabledPaths)
     if (invalidPaths.length > 0) {
       context.ui.toast.show({
         title: "Ghost",

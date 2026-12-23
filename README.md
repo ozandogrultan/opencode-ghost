@@ -10,11 +10,12 @@
   <a href="https://github.com/ozandogrultan/opencode-ghost/stargazers"><img src="https://img.shields.io/github/stars/ozandogrultan/opencode-ghost.svg?style=social" alt="GitHub stars"></a>
 </p>
 
-An **OpenCode V2 TUI plugin** providing next-prompt suggestions, in the
-style of Claude Code: after each turn a small model reads the recent
-conversation and writes the message you would most likely send next, shown as
-a dimmed inline placeholder in the empty composer with
-<kbd>Tab</kbd>/<kbd>→</kbd> to accept it.
+An **OpenCode V2 plugin for the TUI and OpenCode Desktop** providing next-prompt
+suggestions, in the style of Claude Code: after each turn a small model reads
+the recent conversation and writes the message you would most likely send next,
+shown as a dimmed inline ghost in the empty composer with
+<kbd>Tab</kbd>/<kbd>→</kbd> to accept it. One package provides the TUI plugin,
+the Desktop GUI plugin and the shared server RPC it uses.
 
 > Why "ghost": it writes the line you were about to type, then waits for you to
 > take it.
@@ -24,7 +25,8 @@ a dimmed inline placeholder in the empty composer with
 </p>
 
 **Install:** add `"opencode-ghost"` to `plugins` in `~/.config/opencode/cli.json`
-and restart opencode ([details](#install)).
+and restart opencode ([details](#install)). OpenCode Desktop loads the same
+package through its `./gui-experimental` export ([Desktop details](#opencode-desktop-experimental)).
 
 ## What it does
 
@@ -56,7 +58,9 @@ Install both: each activates only in its own domain, with no key conflicts.
 
 ## Requirements
 
-- [opencode](https://opencode.ai) v2 (TUI plugins).
+- [opencode](https://opencode.ai) v2 (TUI plugins) and, for the experimental
+  Desktop GUI plugin, an OpenCode Desktop build supporting GUI plugin contract
+  1.22.
 - A provider/model and authentication method that support OpenCode's stateless
   `generate.text` endpoint. Set `model` explicitly if no default small model is available.
 
@@ -137,6 +141,52 @@ Restart opencode after changing `cli.json`.
 Register a directory containing `tui.tsx`, not the file itself. For an installed
 copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 
+### OpenCode Desktop (experimental)
+
+The same package contains `gui/plugin.toml` (exported as `./gui-experimental`)
+and a prebuilt `gui/index.js` window plugin. The Desktop plugin calls Ghost's
+server RPC (`ghost.generate`), which uses OpenCode's stateless `generate.text`
+endpoint, so it reuses the same model selection, fallback, prompt and reply
+normalization as the TUI plugin.
+
+Register the package in the OpenCode Desktop plugin configuration using the
+same `plugins` array and object options shown above:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-ghost",
+      "options": { "model": "openai/gpt-6-luna-fast" }
+    }
+  ]
+}
+```
+
+For a local checkout, point `"package"` at the repository root, not at `src`.
+On first load OpenCode Desktop asks you to allow the `Ghost` plugin
+(`server-rpc` capability); enable it to activate suggestions. After a turn
+finishes, the suggestion appears as dimmed inline ghost text in the active
+empty composer. Press the first `acceptKeys` entry (default `Tab`) to insert it
+as editable text; it is never submitted automatically. Typing hides the ghost
+and emptying the composer restores it without another model call.
+
+Desktop limitations in this first cut:
+
+- Desktop exposes one keybind slot per command, so only the first `acceptKeys`
+  entry is bound there. Default `["tab", "right"]` means `Tab` accepts and the
+  right arrow does not.
+- Desktop has no `/suggest` commands, persistence, debug/log dialogs or
+  `doctor` probe. Configure `enabled`, `model`, `fallbackModels`,
+  `disabledPaths`, `acceptKeys`, `maxChars`, `idleDelayMs`, `recentMessages`
+  and `system` through plugin options; errors appear as a Ghost toast once per
+  load.
+- `disabledPaths` entries on Desktop must be absolute paths; `~/...` expansion
+  and symlink canonicalization are only available in the TUI plugin.
+- The Desktop plugin is experimental and targets GUI plugin contract 1.22.
+  Suggestions depend on the Desktop build exposing the model catalog, message
+  history, composer ghost text, and server RPC services used here.
+
 ## Options
 
 | Option           | Type       | Default            | Notes                                                        |
@@ -144,8 +194,8 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 | `enabled`        | `boolean`  | `true`              | Initial state; `/suggest` toggles it at runtime (persisted).  |
 | `model`          | `string`   | OpenCode small default | Explicit `provider/model` or `provider/model@variant` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
 | `fallbackModels` | `string[]` | `[]` | Ordered backup models, each with an optional `@variant`. Only list providers you trust with the recent conversation. |
-| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...`. |
-| `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
+| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...` in the TUI; use absolute paths on Desktop. |
+| `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. Desktop binds only the first entry. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
 | `recentMessages` | `number`   | `10`                | How many recent messages feed the suggestion prompt. The newest message and your last three are kept first. |
@@ -376,14 +426,17 @@ With `fallbackModels` omitted or empty:
 
 ```sh
 bun install
+bun run build:gui
 bun run test
 bun run typecheck
 bun run lint:sh
 bash scripts/changelog.sh check
 ```
 
-No build step: like other opencode TUI plugins, the package ships TSX source and
-opencode's runtime transpiles it.
+The TUI plugin ships TSX source that opencode's runtime transpiles. The
+Desktop window plugin must be bundled: `bun run build:gui` writes `gui/index.js`
+and syncs the manifest version from `package.json`. `prepublishOnly` rebuilds it
+before publishing.
 
 ## More OpenCode plugins
 

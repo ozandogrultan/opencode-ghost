@@ -1,0 +1,10 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "ghost"
+name = "Ghost"
+version = "1.7.0"
+contract = "1.22"
+entry = "index.js"
+description = "Predicts your next message and shows it as inline ghost text in OpenCode Desktop."
+os = ["linux", "macos", "windows"]
+capabilities = ["server-rpc"]
+license = "MIT"
