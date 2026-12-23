@@ -54,6 +54,8 @@ export type GuiComposerService = {
   Composing(): boolean
   SetGhostText(text?: string, opts?: { kind?: "suggestion" }): void
   ClearGhostText(): void
+  Picker?(): string | null | undefined
+  readonly PickerChanged?: GuiSignal<[string | null | undefined]>
   readonly TextChanged: GuiSignal<[string]>
   readonly FocusChanged: GuiSignal<[boolean]>
 }
@@ -78,6 +80,22 @@ export type GuiToastService = {
   }): unknown
 }
 
+export type GuiStoreValue<T> = {
+  Get(): T
+  Set(value: T): void
+  readonly Changed?: GuiSignal<[T]>
+}
+
+export type GuiStoreService = {
+  Value<T>(name: string, defaultValue: T): GuiStoreValue<T>
+}
+
+export type GuiDialogService = {
+  AlertAsync?(spec: { title: string; body?: string }): Promise<void>
+  IsOpen?(id: string): boolean
+  AnyOpen?(): boolean
+}
+
 export type GuiCommandSpec = {
   id: string
   title: string
@@ -85,6 +103,7 @@ export type GuiCommandSpec = {
   section?: string
   bind?: string
   editable?: boolean
+  slash?: { name: string; arguments?: boolean }
   hidden?: boolean
   enabled?: boolean | (() => boolean)
   run: (input?: string) => unknown
@@ -98,5 +117,7 @@ export type GuiContext = {
   GetService(name: "Composer"): GuiComposerService
   GetService(name: "Commands"): GuiCommandsService
   GetService(name: "Toast"): GuiToastService
+  GetService(name: "Store"): GuiStoreService
+  GetService(name: "Dialog"): GuiDialogService
   readonly Disposing?: GuiSignal<[string]>
 }

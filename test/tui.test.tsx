@@ -5,6 +5,7 @@ import { createEffect, createRoot, createSignal } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import type { Context } from "@opencode/plugin/tui/context"
 import plugin, { createGhostPlugin } from "../src/tui"
+import { GHOST_SESSION_EVENTS } from "../src/events"
 
 type Route = { type: "home" } | { type: "session"; sessionID: string } | { type: "plugin"; id: string; name: string }
 
@@ -1296,5 +1297,16 @@ test("/suggest reset during a doctor backoff pause aborts without another probe 
     expect(harness.lastAlert()).toBeUndefined()
   } finally {
     harness.unload()
+  }
+})
+
+
+test("TUI subscribes to the same session events as Desktop and removes listeners on unload", () => {
+  const harness = boot()
+  try {
+    for (const type of GHOST_SESSION_EVENTS) expect(harness.listenerCount(type)).toBe(1)
+  } finally {
+    harness.unload()
+    for (const type of GHOST_SESSION_EVENTS) expect(harness.listenerCount(type)).toBe(0)
   }
 })

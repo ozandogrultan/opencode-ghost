@@ -51,3 +51,26 @@ test("Ghost server RPC rejects malformed input", async () => {
     registered!.generate({ prompt: "Predict next", model: { providerID: "stub" } }, { signal: new AbortController().signal }),
   ).rejects.toThrow("Invalid Ghost generate input")
 })
+
+test("Ghost server RPC resolvePaths canonicalizes paths and rejects malformed input", async () => {
+  let registered: Record<string, (input: unknown, context: { signal: AbortSignal }) => Promise<unknown>> | undefined
+  const ctx = {
+    rpc: {
+      async register(_definition: unknown, handlers: typeof registered) {
+        registered = handlers
+        return { dispose: async () => {}, events: { emit: async () => {} } }
+      },
+    },
+    experimental: { generate: { async text() { return { text: "unused" } } } },
+  }
+  await plugin.setup(ctx as never)
+  expect(registered?.resolvePaths).toBeDefined()
+  const result = await registered!.resolvePaths(
+    { paths: ["/tmp/../tmp", " "] },
+    { signal: new AbortController().signal },
+  )
+  expect(result).toEqual({ paths: ["/tmp"], invalid: ["disabledPaths[1]"] })
+  await expect(
+    registered!.resolvePaths({ paths: "bad" }, { signal: new AbortController().signal }),
+  ).rejects.toThrow("Invalid Ghost resolvePaths input")
+})

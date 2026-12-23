@@ -5,6 +5,9 @@ export type GhostGenerateInput = {
   model: { providerID: string; id: string; variant?: string }
 }
 
+export type GhostResolvePathsInput = { paths: string[] }
+export type GhostResolvePathsOutput = { paths: string[]; invalid: string[] }
+
 export const GhostGenerateInputSchema = {
   type: "object",
   properties: {
@@ -36,9 +39,32 @@ export const GhostRpc = Rpc.define({
         additionalProperties: false,
       },
     },
+    resolvePaths: {
+      input: {
+        type: "object",
+        properties: { paths: { type: "array", items: { type: "string" } } },
+        required: ["paths"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          paths: { type: "array", items: { type: "string" } },
+          invalid: { type: "array", items: { type: "string" } },
+        },
+        required: ["paths", "invalid"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {},
 })
+
+export function isGhostResolvePathsInput(value: unknown): value is GhostResolvePathsInput {
+  if (!value || typeof value !== "object") return false
+  const paths = (value as Record<string, unknown>).paths
+  return Array.isArray(paths) && paths.every((path) => typeof path === "string")
+}
 
 export function isGhostGenerateInput(value: unknown): value is GhostGenerateInput {
   if (!value || typeof value !== "object") return false

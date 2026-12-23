@@ -267,6 +267,428 @@ function errorDetail(error) {
   const text = error instanceof Error ? error.message : typeof error === "string" ? error : error === undefined || error === null ? "" : String(error);
   return clip(text, MAX_ERROR_DETAIL) || "unknown error";
 }
+var OUTCOME_LABELS = {
+  ok: "ok",
+  empty: "empty",
+  "too-long": "too long",
+  echo: "echo",
+  unavailable: "no model",
+  error: "error",
+  aborted: "aborted",
+  shown: "shown",
+  hidden: "hidden"
+};
+function clockTime(at) {
+  const date = new Date(at);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+function formatDiagnostic(entry) {
+  const parts = [clockTime(entry.at), OUTCOME_LABELS[entry.outcome], entry.model ?? "—"];
+  if (entry.durationMs !== undefined)
+    parts.push(`${entry.durationMs}ms`);
+  if (entry.chars !== undefined)
+    parts.push(`${entry.chars} chars`);
+  const stages = [["sync", entry.stages?.syncMs], ["model", entry.stages?.modelMs], ["generation", entry.stages?.generationMs]];
+  const timing = stages.filter(([, ms]) => ms !== undefined).map(([name, ms]) => `${name} ${ms}ms`).join(", ");
+  const line = parts.join(" ") + (timing ? `
+  ${timing}` : "");
+  return entry.detail ? `${line}
+  ${entry.detail}` : line;
+}
+function formatDiagnostics(entries) {
+  if (entries.length === 0)
+    return "No generation attempts recorded yet.";
+  return entries.map(formatDiagnostic).join(`
+`);
+}
+function createDisplayTracker(log, usage, onDebug) {
+  let counted;
+  let lastDisplay;
+  return {
+    track(current) {
+      if (!current) {
+        counted = undefined;
+        lastDisplay = undefined;
+        return;
+      }
+      if (current.status === "shown" && counted !== current.id) {
+        counted = current.id;
+        usage.count(current.model, "shown");
+      }
+      if (current.status === lastDisplay)
+        return;
+      lastDisplay = current.status;
+      const recorded = log.record({
+        sessionID: current.sessionID,
+        outcome: current.status === "shown" ? "shown" : "hidden",
+        chars: current.chars,
+        ...current.status === "shown" ? {} : { detail: current.status }
+      });
+      onDebug?.(recorded);
+    }
+  };
+}
+var USAGE_MODEL_LIMIT = 20;
+function createUsage(limit = USAGE_MODEL_LIMIT) {
+  const models = new Map;
+  return {
+    count(model, event) {
+      const entry = models.get(model) ?? { shown: 0, accepted: 0 };
+      entry[event]++;
+      models.delete(model);
+      models.set(model, entry);
+      if (models.size > limit)
+        models.delete(models.keys().next().value);
+    },
+    format() {
+      if (models.size === 0)
+        return "None shown yet.";
+      return [...models].reverse().map(([model, { shown, accepted }]) => `${model} ${accepted}/${shown} accepted (${Math.round(accepted / shown * 100)}%)`).join(`
+`);
+    }
+  };
+}
+
+// src/keys.ts
+var MODIFIERS = ["ctrl", "alt", "shift", "super", "hyper"];
+var KEY_ALIASES = {
+  control: "ctrl",
+  meta: "alt",
+  option: "alt",
+  opt: "alt",
+  cmd: "super",
+  command: "super",
+  win: "super",
+  esc: "escape"
+};
+function canonicalKey(key) {
+  const parts = key.trim().toLowerCase().split("+").map((part) => KEY_ALIASES[part] ?? part);
+  const name = parts.pop() ?? "";
+  return [...MODIFIERS.filter((modifier) => parts.includes(modifier)), name].join("+");
+}
+function isValidKey(key) {
+  const parts = key.trim().toLowerCase().split("+").map((part) => part.trim());
+  const name = parts.pop();
+  return !!name && parts.every((part) => MODIFIERS.includes(KEY_ALIASES[part] ?? part));
+}
+
+// src/paths-browser.ts
+function normalizePath(path) {
+  const withSlashes = path.trim().replaceAll("\\", "/");
+  const drive = /^[a-zA-Z]:\//.exec(withSlashes)?.[0] ?? "";
+  const absolute = drive !== "" || withSlashes.startsWith("/");
+  const rest = drive ? withSlashes.slice(drive.length) : withSlashes;
+  const segments = [];
+  for (const segment of rest.split("/")) {
+    if (!segment || segment === ".")
+      continue;
+    if (segment === "..") {
+      if (segments.length > 0 && segments.at(-1) !== "..")
+        segments.pop();
+      else if (!absolute)
+        segments.push(segment);
+      continue;
+    }
+    segments.push(segment);
+  }
+  const body = segments.join("/");
+  if (drive)
+    return `${drive}${body}`;
+  if (absolute)
+    return `/${body}`;
+  return body || ".";
+}
+var comparable = (path) => normalizePath(path).toLowerCase();
+function isAbsolutePath(path) {
+  return path.startsWith("/") || /^[a-zA-Z]:\//.test(path);
+}
+function relativePath(from, to) {
+  const a = comparable(from);
+  const b = comparable(to);
+  if (a === b)
+    return "";
+  const prefix = a.endsWith("/") ? a : `${a}/`;
+  return b.startsWith(prefix) ? b.slice(prefix.length) : undefined;
+}
+function parseDisabledPaths(value) {
+  if (value === undefined)
+    return { paths: [], invalid: [] };
+  if (!Array.isArray(value))
+    return { paths: [], invalid: ["expected an array"] };
+  const paths = [];
+  const invalid = [];
+  const seen = new Set;
+  for (const [index, spec] of value.entries()) {
+    if (typeof spec !== "string") {
+      invalid.push(String(spec));
+      continue;
+    }
+    const trimmed = spec.trim();
+    if (!trimmed) {
+      invalid.push(`disabledPaths[${index}]`);
+      continue;
+    }
+    const normalized = normalizePath(trimmed);
+    const key = comparable(normalized);
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    paths.push(normalized);
+  }
+  return { paths, invalid };
+}
+function isDisabledDirectory(directory, disabledPaths) {
+  if (disabledPaths.length === 0)
+    return false;
+  if (!directory)
+    return true;
+  return disabledPaths.some((disabled) => {
+    if (!isAbsolutePath(disabled))
+      return relativePath(disabled, directory) !== undefined;
+    return relativePath(disabled, directory) !== undefined;
+  });
+}
+
+// src/options.ts
+var DEFAULT_SYSTEM = [
+  "You write the next message that the USER of a coding agent would send.",
+  "Write what the user says AFTER the assistant's latest reply.",
+  "",
+  "Rules:",
+  "- Move the conversation forward. Never repeat, quote, or paraphrase the user's own previous message.",
+  "- Copy the tone, language and length of the user's earlier messages in the transcript, even when the assistant uses another language: short, direct, one line, plain text only.",
+  '- If the assistant proposed a single next step or asked for approval, a brief affirmation such as "Yes." or "Go ahead." is best.',
+  "- If the assistant offered options or recommended one, pick the recommended option, or the first one if none is recommended.",
+  "- If the assistant asked a question the transcript answers, answer it briefly.",
+  '- If the tool activity shows a failure that the assistant did not mention, the user asks about it, for example "did that last command fail?".',
+  "- Never invent a question or a new task. An answered question with nothing left to do gets NONE.",
+  "- If the work is finished and verified and the user mentioned a next step earlier in the transcript (commit, open the PR, or run the remaining checks), ask for that step now. Never add one they did not mention.",
+  "- No markdown, no quotes, no backticks, no preamble.",
+  "",
+  "Examples:",
+  "Assistant: I ran the tests - 13 passed, 0 failed.",
+  "Next user message: great, thanks",
+  "Assistant: That changes the hook contract. Want me to proceed?",
+  "Next user message: yes, go ahead",
+  "Assistant: Which model should the small tasks use?",
+  "Next user message: the fast free one",
+  "Assistant: I see two approaches. A (recommended) patches the parser; B rewrites the loader.",
+  "Next user message: go with A",
+  "Tool activity: edit ok, shell failed",
+  "Assistant: The change is in.",
+  "Next user message: did that last command fail?",
+  "Assistant: The fix is in and verified. Anything else?",
+  "Next user message: NONE",
+  "",
+  "Output exactly NONE when no reply is clearly right: the assistant only reported status with nothing pending, or the answer needs information only the user has."
+].join(`
+`);
+var DEFAULTS = {
+  enabled: true,
+  acceptKeys: ["tab", "right"],
+  maxChars: 120,
+  idleDelayMs: 500,
+  recentMessages: 10
+};
+var REMOVED_OPTION_KEYS = ["endpoint", "apiKey", "internalSessionMarkerDir", "argHints"];
+function removedOptionKeys(raw) {
+  if (!raw)
+    return [];
+  return REMOVED_OPTION_KEYS.filter((key) => key in raw);
+}
+function parseFallbackModels(value) {
+  if (value === undefined)
+    return { models: [], invalid: [] };
+  if (!Array.isArray(value))
+    return { models: [], invalid: ["expected an array"] };
+  const models = [];
+  const invalid = [];
+  const seen = new Set;
+  for (const [index, spec] of value.entries()) {
+    const label = typeof spec === "string" ? spec.trim() : String(spec);
+    const model = typeof spec === "string" ? parseModel(label) : undefined;
+    if (!model) {
+      invalid.push(label || `fallbackModels[${index}]`);
+      continue;
+    }
+    const key = modelKey(model);
+    if (!seen.has(key)) {
+      seen.add(key);
+      models.push(model);
+    }
+  }
+  return { models, invalid };
+}
+function invalidFallbackModels(options) {
+  return parseFallbackModels(options?.fallbackModels).invalid;
+}
+function invalidDisabledPaths(options, parseDisabledPaths2 = parseDisabledPaths) {
+  return parseDisabledPaths2(options?.disabledPaths).invalid;
+}
+function resolveOptions(options, parseDisabledPaths2 = parseDisabledPaths) {
+  const input = options ?? {};
+  const maxChars = input.maxChars;
+  const idleDelayMs = input.idleDelayMs;
+  const recentMessages = input.recentMessages;
+  const acceptKeys = Array.isArray(input.acceptKeys) ? [...new Set(input.acceptKeys.filter((key) => typeof key === "string" && key.trim() && isValidKey(key)).map(canonicalKey))] : [];
+  return {
+    enabled: typeof input.enabled === "boolean" ? input.enabled : DEFAULTS.enabled,
+    model: typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined,
+    fallbackModels: parseFallbackModels(input.fallbackModels).models,
+    disabledPaths: parseDisabledPaths2(input.disabledPaths).paths,
+    acceptKeys: acceptKeys.length > 0 ? acceptKeys : [...DEFAULTS.acceptKeys],
+    maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULTS.maxChars,
+    idleDelayMs: typeof idleDelayMs === "number" && Number.isFinite(idleDelayMs) && idleDelayMs >= 0 ? idleDelayMs : DEFAULTS.idleDelayMs,
+    recentMessages: typeof recentMessages === "number" && Number.isInteger(recentMessages) && recentMessages > 0 ? recentMessages : DEFAULTS.recentMessages,
+    system: typeof input.system === "string" && input.system.trim() ? input.system : DEFAULT_SYSTEM
+  };
+}
+function parseSuggestCommand(input) {
+  const raw = input?.trim() ?? "";
+  if (!raw)
+    return { type: "toggle" };
+  if (raw === "log")
+    return { type: "log" };
+  if (raw === "doctor")
+    return { type: "doctor" };
+  if (raw === "reset")
+    return { type: "reset" };
+  if (raw === "debug")
+    return { type: "debug", value: undefined };
+  const debug = /^debug\s+(on|off)$/.exec(raw);
+  if (debug)
+    return { type: "debug", value: debug[1] === "on" };
+  const match = /^model\s+(\S+)$/.exec(raw);
+  if (!match || match[1] !== "clear" && !parseModel(match[1]))
+    return { type: "invalid" };
+  return { type: "model", model: match[1] === "clear" ? undefined : match[1] };
+}
+function suggestionModel(runtime, configured) {
+  const spec = runtime ?? configured;
+  if (spec === undefined)
+    return;
+  const model = parseModel(spec);
+  if (!model)
+    throw new Error("Invalid suggestion model; set /suggest model provider/model");
+  return model;
+}
+
+// src/commands.ts
+var INVALID_COMMAND = "Use /suggest, /suggest model provider/model[@variant], /suggest model clear, /suggest debug [on|off], /suggest log, /suggest doctor, or /suggest reset";
+function formatRemaining(ms) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+}
+function createSuggestCommands(runtime) {
+  let doctorController;
+  const abortDoctor = () => {
+    doctorController?.abort();
+    doctorController = undefined;
+  };
+  const run = async (input) => {
+    const command = parseSuggestCommand(input);
+    if (command.type === "model") {
+      abortDoctor();
+      runtime.clearSuggestion();
+      runtime.resetWarning();
+      runtime.catalog.clear();
+      runtime.missingModels.clear();
+      runtime.fallbacks.clear();
+      await runtime.state.update((draft) => {
+        draft.model = command.model;
+      });
+      runtime.clearSuggestion();
+      const current = runtime.state.get();
+      runtime.toast(`Suggestion model: ${current.model ?? runtime.options.model ?? "OpenCode small default"}`);
+      return;
+    }
+    if (command.type === "debug") {
+      let next = false;
+      await runtime.state.update((draft) => {
+        next = command.value ?? draft.debug !== true;
+        draft.debug = next;
+      });
+      runtime.toast(`Ghost debug: ${next ? "on" : "off"}`);
+      return;
+    }
+    if (command.type === "doctor") {
+      runtime.clearSuggestion();
+      abortDoctor();
+      const controller = new AbortController;
+      doctorController = controller;
+      runtime.toast("Checking suggestion models...");
+      let lines;
+      try {
+        lines = await runtime.doctor(controller.signal);
+      } catch (error) {
+        lines = [`Model check failed: ${errorDetail(error)}`];
+      }
+      if (controller.signal.aborted)
+        return;
+      if (doctorController === controller)
+        doctorController = undefined;
+      await runtime.alert("Ghost — model check", lines.join(`
+`));
+      return;
+    }
+    if (command.type === "reset") {
+      abortDoctor();
+      runtime.clearSuggestion();
+      runtime.catalog.clear();
+      runtime.missingModels.clear();
+      runtime.fallbacks.clear();
+      runtime.resetWarning();
+      runtime.toast("Suggestion retry state reset");
+      return;
+    }
+    if (command.type === "log") {
+      const state = runtime.state.get();
+      const override = state.model ?? runtime.options.model;
+      const configured = runtime.options.fallbackModels.length ? runtime.options.fallbackModels.map(modelLabel).join(" -> ") : "none";
+      const cooling = runtime.fallbacks.snapshot(runtime.location()).map(({ model, remainingMs }) => `${modelLabel(model)} ${formatRemaining(remainingMs)}`);
+      const summary = `suggestions ${state.enabled ? "on" : "off"}, debug ${state.debug === true ? "on" : "off"}, model ${override ?? "OpenCode small default"}
+fallbacks ${configured}${cooling.length ? `; cooling ${cooling.join(", ")}` : ""}`;
+      const message = `${summary}
+
+Now
+${runtime.live()}
+
+Accepted since the plugin loaded
+${runtime.usage.format()}
+
+Display changes
+${runtime.displayLog.list().length ? formatDiagnostics(runtime.displayLog.list()) : "None recorded yet."}
+
+Generations
+${formatDiagnostics(runtime.diagnostics.list())}`;
+      await runtime.alert("Ghost — diagnostics", message);
+      return;
+    }
+    if (command.type === "invalid") {
+      runtime.toast(INVALID_COMMAND, "warning");
+      return;
+    }
+    abortDoctor();
+    runtime.clearSuggestion();
+    let next = false;
+    await runtime.state.update((draft) => {
+      next = !draft.enabled;
+      draft.enabled = next;
+    });
+    runtime.clearSuggestion();
+    if (!next) {
+      runtime.toast("Prompt suggestions: off");
+      return;
+    }
+    runtime.toast("Prompt suggestions: on");
+    runtime.catalog.clear();
+    runtime.missingModels.clear();
+    runtime.fallbacks.clear();
+    runtime.onEnabled();
+  };
+  return { run, abortDoctor };
+}
 
 // src/errors.ts
 var TAG_KINDS = [
@@ -476,6 +898,132 @@ async function generateSuggestion(client, prompt, model, signal, { onError, allo
   }
 }
 
+// src/doctor.ts
+var DOCTOR_PROMPT = "Reply with OK.";
+var DOCTOR_TIMEOUT_MS = 5000;
+var DOCTOR_RETRY_MS = [250, 500, 1000];
+async function checkModelAvailability(options) {
+  const { opts, modelOverride, location, session, client, catalog, missingModels, fallbacks, signal, allowed, stop } = options;
+  const timeoutMs = options.timeoutMs ?? DOCTOR_TIMEOUT_MS;
+  const retryDelays = options.retryDelays ?? DOCTOR_RETRY_MS;
+  let explicit;
+  try {
+    explicit = suggestionModel(modelOverride, opts.model);
+  } catch (error) {
+    return [`primary: ${errorDetail(error)}`];
+  }
+  const lines = ["Minimal check; no conversation transcript is sent."];
+  const seen = new Set;
+  const specs = [{ spec: explicit, role: "primary" }, ...opts.fallbackModels.map((spec) => ({ spec, role: "fallback" }))];
+  let count = 0;
+  for (const { spec, role } of specs) {
+    if (signal.aborted || !allowed())
+      return stop();
+    const name = role === "primary" ? "primary" : `${modelLabel(spec)} (fallback)`;
+    let resolved;
+    let label = "";
+    let started = 0;
+    try {
+      const text = await withTimeout(async (current) => {
+        resolved = spec ? await resolveExplicitModel(client, location, current, spec, catalog) : await resolveSmallModel(client, location, current, session, catalog);
+        if (!resolved || current.aborted || !allowed() || seen.has(modelKey(resolved)))
+          return;
+        seen.add(modelKey(resolved));
+        label = `${++count}. ${modelLabel(resolved)} (${role})`;
+        started = Date.now();
+        let failed = false;
+        let failure;
+        const timed = {
+          ...client,
+          generate: {
+            ...client.generate,
+            text: (...args) => {
+              started = Date.now();
+              return client.generate.text(...args);
+            }
+          }
+        };
+        const missing = missingModels.at(location);
+        const raw = await generateSuggestion(timed, DOCTOR_PROMPT, resolved, current, {
+          onError: (error) => {
+            failed = true;
+            failure = error;
+          },
+          allowed,
+          retryDelays,
+          listed: (selected, lookupSignal) => catalogLists(catalog, location, selected, lookupSignal),
+          missing: { has: missing.has, delete: missing.delete, add: () => {} }
+        });
+        if (failed)
+          throw failure instanceof SuggestionModelError ? failure.cause : failure;
+        if (current.aborted || !allowed())
+          return;
+        return raw ?? "";
+      }, signal, timeoutMs);
+      if (signal.aborted || !allowed())
+        return stop();
+      if (!resolved && role === "primary")
+        lines.push(explicit ? "primary: not available in the model catalog" : "primary: no default small model resolved");
+      if (text === undefined)
+        continue;
+      fallbacks.resetModel(location, resolved);
+      lines.push(`${label}: ok${text.trim() ? "" : " (empty response)"} ${Date.now() - started}ms`);
+    } catch (error) {
+      if (signal.aborted || !allowed())
+        return stop();
+      lines.push(label ? `${label}: failed — ${errorDetail(error)}` : `${name}: ${role === "primary" ? "" : "failed — "}${errorDetail(error)}`);
+    }
+  }
+  return lines;
+}
+
+// src/events.ts
+function eventSessionID(data) {
+  if (!data || typeof data !== "object")
+    return;
+  const record = data;
+  const id = record.sessionID ?? record.sessionId ?? record.id;
+  return typeof id === "string" ? id : undefined;
+}
+function eventStatusType(data) {
+  if (!data || typeof data !== "object")
+    return;
+  const status = data.status;
+  if (!status || typeof status !== "object")
+    return;
+  const type = status.type;
+  return typeof type === "string" ? type : undefined;
+}
+function sessionEventAction(type, data) {
+  switch (type) {
+    case "session.execution.started":
+    case "session.compaction.started":
+    case "session.revert.staged":
+    case "session.revert.committed":
+      return { type: "cancel" };
+    case "session.deleted":
+      return { type: "deleted" };
+    case "session.execution.succeeded":
+    case "session.execution.failed":
+    case "session.execution.interrupted":
+    case "session.compaction.ended":
+    case "session.compaction.failed":
+    case "session.revert.cleared":
+    case "session.idle":
+      return { type: "schedule" };
+    case "session.status": {
+      const status = eventStatusType(data);
+      if (status === "busy")
+        return { type: "cancel" };
+      if (status === "idle")
+        return { type: "schedule" };
+      return { type: "ignore" };
+    }
+    default:
+      return { type: "ignore" };
+  }
+}
+
 // src/fallback.ts
 var locationKey = (location) => JSON.stringify(location) ?? "undefined";
 var keyOf = (location, model) => JSON.stringify([locationKey(location), modelKey(model)]);
@@ -571,210 +1119,6 @@ function createFallbacks(now = Date.now, attemptMs = 5000, budgetMs = 15000) {
       throw new Error("No suggestion model available. Check /suggest log for details.");
     }
   };
-}
-
-// src/keys.ts
-var MODIFIERS = ["ctrl", "alt", "shift", "super", "hyper"];
-var KEY_ALIASES = {
-  control: "ctrl",
-  meta: "alt",
-  option: "alt",
-  opt: "alt",
-  cmd: "super",
-  command: "super",
-  win: "super",
-  esc: "escape"
-};
-function canonicalKey(key) {
-  const parts = key.trim().toLowerCase().split("+").map((part) => KEY_ALIASES[part] ?? part);
-  const name = parts.pop() ?? "";
-  return [...MODIFIERS.filter((modifier) => parts.includes(modifier)), name].join("+");
-}
-function isValidKey(key) {
-  const parts = key.trim().toLowerCase().split("+").map((part) => part.trim());
-  const name = parts.pop();
-  return !!name && parts.every((part) => MODIFIERS.includes(KEY_ALIASES[part] ?? part));
-}
-
-// src/paths-browser.ts
-function normalizePath(path) {
-  const withSlashes = path.trim().replaceAll("\\", "/");
-  const drive = /^[a-zA-Z]:\//.exec(withSlashes)?.[0] ?? "";
-  const absolute = drive !== "" || withSlashes.startsWith("/");
-  const rest = drive ? withSlashes.slice(drive.length) : withSlashes;
-  const segments = [];
-  for (const segment of rest.split("/")) {
-    if (!segment || segment === ".")
-      continue;
-    if (segment === "..") {
-      if (segments.length > 0 && segments.at(-1) !== "..")
-        segments.pop();
-      else if (!absolute)
-        segments.push(segment);
-      continue;
-    }
-    segments.push(segment);
-  }
-  const body = segments.join("/");
-  if (drive)
-    return `${drive}${body}`;
-  if (absolute)
-    return `/${body}`;
-  return body || ".";
-}
-var comparable = (path) => normalizePath(path).toLowerCase();
-function isAbsolutePath(path) {
-  return path.startsWith("/") || /^[a-zA-Z]:\//.test(path);
-}
-function relativePath(from, to) {
-  const a = comparable(from);
-  const b = comparable(to);
-  if (a === b)
-    return "";
-  const prefix = a.endsWith("/") ? a : `${a}/`;
-  return b.startsWith(prefix) ? b.slice(prefix.length) : undefined;
-}
-function parseDisabledPaths(value) {
-  if (value === undefined)
-    return { paths: [], invalid: [] };
-  if (!Array.isArray(value))
-    return { paths: [], invalid: ["expected an array"] };
-  const paths = [];
-  const invalid = [];
-  const seen = new Set;
-  for (const [index, spec] of value.entries()) {
-    if (typeof spec !== "string") {
-      invalid.push(String(spec));
-      continue;
-    }
-    const trimmed = spec.trim();
-    if (!trimmed) {
-      invalid.push(`disabledPaths[${index}]`);
-      continue;
-    }
-    const normalized = normalizePath(trimmed);
-    const key = comparable(normalized);
-    if (seen.has(key))
-      continue;
-    seen.add(key);
-    paths.push(normalized);
-  }
-  return { paths, invalid };
-}
-function isDisabledDirectory(directory, disabledPaths) {
-  if (disabledPaths.length === 0)
-    return false;
-  if (!directory)
-    return true;
-  return disabledPaths.some((disabled) => {
-    if (!isAbsolutePath(disabled))
-      return relativePath(disabled, directory) !== undefined;
-    return relativePath(disabled, directory) !== undefined;
-  });
-}
-
-// src/options.ts
-var DEFAULT_SYSTEM = [
-  "You write the next message that the USER of a coding agent would send.",
-  "Write what the user says AFTER the assistant's latest reply.",
-  "",
-  "Rules:",
-  "- Move the conversation forward. Never repeat, quote, or paraphrase the user's own previous message.",
-  "- Copy the tone, language and length of the user's earlier messages in the transcript, even when the assistant uses another language: short, direct, one line, plain text only.",
-  '- If the assistant proposed a single next step or asked for approval, a brief affirmation such as "Yes." or "Go ahead." is best.',
-  "- If the assistant offered options or recommended one, pick the recommended option, or the first one if none is recommended.",
-  "- If the assistant asked a question the transcript answers, answer it briefly.",
-  '- If the tool activity shows a failure that the assistant did not mention, the user asks about it, for example "did that last command fail?".',
-  "- Never invent a question or a new task. An answered question with nothing left to do gets NONE.",
-  "- If the work is finished and verified and the user mentioned a next step earlier in the transcript (commit, open the PR, or run the remaining checks), ask for that step now. Never add one they did not mention.",
-  "- No markdown, no quotes, no backticks, no preamble.",
-  "",
-  "Examples:",
-  "Assistant: I ran the tests - 13 passed, 0 failed.",
-  "Next user message: great, thanks",
-  "Assistant: That changes the hook contract. Want me to proceed?",
-  "Next user message: yes, go ahead",
-  "Assistant: Which model should the small tasks use?",
-  "Next user message: the fast free one",
-  "Assistant: I see two approaches. A (recommended) patches the parser; B rewrites the loader.",
-  "Next user message: go with A",
-  "Tool activity: edit ok, shell failed",
-  "Assistant: The change is in.",
-  "Next user message: did that last command fail?",
-  "Assistant: The fix is in and verified. Anything else?",
-  "Next user message: NONE",
-  "",
-  "Output exactly NONE when no reply is clearly right: the assistant only reported status with nothing pending, or the answer needs information only the user has."
-].join(`
-`);
-var DEFAULTS = {
-  enabled: true,
-  acceptKeys: ["tab", "right"],
-  maxChars: 120,
-  idleDelayMs: 500,
-  recentMessages: 10
-};
-var REMOVED_OPTION_KEYS = ["endpoint", "apiKey", "internalSessionMarkerDir", "argHints"];
-function removedOptionKeys(raw) {
-  if (!raw)
-    return [];
-  return REMOVED_OPTION_KEYS.filter((key) => key in raw);
-}
-function parseFallbackModels(value) {
-  if (value === undefined)
-    return { models: [], invalid: [] };
-  if (!Array.isArray(value))
-    return { models: [], invalid: ["expected an array"] };
-  const models = [];
-  const invalid = [];
-  const seen = new Set;
-  for (const [index, spec] of value.entries()) {
-    const label = typeof spec === "string" ? spec.trim() : String(spec);
-    const model = typeof spec === "string" ? parseModel(label) : undefined;
-    if (!model) {
-      invalid.push(label || `fallbackModels[${index}]`);
-      continue;
-    }
-    const key = modelKey(model);
-    if (!seen.has(key)) {
-      seen.add(key);
-      models.push(model);
-    }
-  }
-  return { models, invalid };
-}
-function invalidFallbackModels(options) {
-  return parseFallbackModels(options?.fallbackModels).invalid;
-}
-function invalidDisabledPaths(options, parseDisabledPaths2 = parseDisabledPaths) {
-  return parseDisabledPaths2(options?.disabledPaths).invalid;
-}
-function resolveOptions(options, parseDisabledPaths2 = parseDisabledPaths) {
-  const input = options ?? {};
-  const maxChars = input.maxChars;
-  const idleDelayMs = input.idleDelayMs;
-  const recentMessages = input.recentMessages;
-  const acceptKeys = Array.isArray(input.acceptKeys) ? [...new Set(input.acceptKeys.filter((key) => typeof key === "string" && key.trim() && isValidKey(key)).map(canonicalKey))] : [];
-  return {
-    enabled: typeof input.enabled === "boolean" ? input.enabled : DEFAULTS.enabled,
-    model: typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined,
-    fallbackModels: parseFallbackModels(input.fallbackModels).models,
-    disabledPaths: parseDisabledPaths2(input.disabledPaths).paths,
-    acceptKeys: acceptKeys.length > 0 ? acceptKeys : [...DEFAULTS.acceptKeys],
-    maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULTS.maxChars,
-    idleDelayMs: typeof idleDelayMs === "number" && Number.isFinite(idleDelayMs) && idleDelayMs >= 0 ? idleDelayMs : DEFAULTS.idleDelayMs,
-    recentMessages: typeof recentMessages === "number" && Number.isInteger(recentMessages) && recentMessages > 0 ? recentMessages : DEFAULTS.recentMessages,
-    system: typeof input.system === "string" && input.system.trim() ? input.system : DEFAULT_SYSTEM
-  };
-}
-function suggestionModel(runtime, configured) {
-  const spec = runtime ?? configured;
-  if (spec === undefined)
-    return;
-  const model = parseModel(spec);
-  if (!model)
-    throw new Error("Invalid suggestion model; set /suggest model provider/model");
-  return model;
 }
 
 // src/pipeline.ts
@@ -918,6 +1262,39 @@ function buildTranscript(messages, recentMessages) {
 
 Task: write the user's next message.`;
 }
+function lastTurnKey(messages) {
+  let lastAssistant;
+  for (let index = messages.length - 1;index >= 0; index--) {
+    const message = messages[index];
+    if (!message)
+      continue;
+    const id = typeof message.id === "string" && message.id ? message.id : `${String(message.type)}:${index}`;
+    if (message.type === "assistant") {
+      lastAssistant ??= id;
+      continue;
+    }
+    if (message.type === "user")
+      return `${id}:${lastAssistant ?? ""}`;
+  }
+  return;
+}
+function createTurnTracker(limit = 1024) {
+  const turns = new Map;
+  return {
+    claim(sessionID, messages) {
+      const key = lastTurnKey(messages);
+      if (!key || turns.get(sessionID) === key)
+        return false;
+      turns.set(sessionID, key);
+      if (turns.size > limit)
+        turns.delete(turns.keys().next().value);
+      return true;
+    },
+    clear() {
+      turns.clear();
+    }
+  };
+}
 function lastUserText(messages) {
   for (let i = messages.length - 1;i >= 0; i--) {
     const message = messages[i];
@@ -934,10 +1311,179 @@ ${transcript}
 Return one line of at most ${maxChars} characters. If no suggestion is appropriate, return NONE. Do not include explanations.`;
 }
 
+// src/generation.ts
+var LOOKUP_TIMEOUT_MS = 5000;
+async function runSuggestion(options) {
+  const {
+    sessionID,
+    location,
+    session,
+    opts,
+    modelOverride,
+    client,
+    catalog,
+    fallbacks,
+    missingModels,
+    signal,
+    allowed,
+    loadMessages,
+    claimTurn,
+    record,
+    warnGeneration,
+    warnSync,
+    onIneligible,
+    onNewTurn
+  } = options;
+  if (!allowed())
+    return {};
+  const started = Date.now();
+  const elapsed = () => Date.now() - started;
+  const stages = {};
+  const measure = async (stage, run) => {
+    const start = Date.now();
+    try {
+      return await run();
+    } finally {
+      stages[stage] = Date.now() - start;
+    }
+  };
+  const skips = [];
+  const noteGeneration = (entry) => record({
+    ...entry,
+    detail: [...skips, entry.detail].filter(Boolean).join("; ") || undefined,
+    sessionID,
+    durationMs: elapsed(),
+    stages: { ...stages }
+  });
+  const ineligible = () => {
+    onIneligible?.();
+    if (!signal.aborted)
+      noteGeneration({ outcome: "aborted", ...model ? { model: modelLabel(model) } : {} });
+    return {};
+  };
+  let model;
+  let failure;
+  let syncing = true;
+  try {
+    const messages = await measure("syncMs", loadMessages);
+    syncing = false;
+    if (signal.aborted)
+      return {};
+    if (!allowed())
+      return ineligible();
+    if (claimTurn && !claimTurn(messages))
+      return {};
+    onNewTurn?.();
+    const transcript = buildTranscript(messages, opts.recentMessages);
+    if (!transcript)
+      return {};
+    const explicit = suggestionModel(modelOverride, opts.model);
+    model = await measure("modelMs", () => withTimeout((current) => explicit ? resolveExplicitModel(client, location, current, explicit, catalog) : resolveSmallModel(client, location, current, session, catalog), signal, options.lookupTimeoutMs ?? LOOKUP_TIMEOUT_MS).catch((error) => {
+      const timedOut = error instanceof TimeoutError;
+      if (signal.aborted || !timedOut && !isNoSmallModel(error))
+        throw error;
+      if (!explicit && opts.fallbackModels.length === 0)
+        throw error;
+      if (timedOut)
+        skips.push("primary model lookup timed out");
+      if (!explicit)
+        return;
+      const { literalID: _, ...spec } = explicit;
+      return spec;
+    }));
+    if (signal.aborted)
+      return {};
+    if (!allowed())
+      return ineligible();
+    if (!model && opts.fallbackModels.length === 0) {
+      noteGeneration({ outcome: "unavailable", detail: "model catalog is empty" });
+      return {};
+    }
+    const prompt = suggestionPrompt(opts.system, transcript, opts.maxChars);
+    const primary = model;
+    if (!primary)
+      skips.push("no default model");
+    const result = await measure("generationMs", () => runGenerationPipeline({
+      client,
+      prompt,
+      primary,
+      fallbacks,
+      fallbackModels: opts.fallbackModels,
+      location,
+      signal,
+      allowed,
+      resolveCandidate: (candidate, current) => resolveExplicitModel(client, location, current, candidate, catalog),
+      retryDelays: options.retryDelays,
+      listed: (selected, current) => catalogLists(catalog, location, selected, current),
+      missing: missingModels.at(location)
+    }));
+    skips.push(...result.skips);
+    failure = result.failure;
+    model = result.model ?? primary;
+    if (signal.aborted)
+      return {};
+    if (failure)
+      warnGeneration(failure);
+    if (failure) {
+      const modelError = failure instanceof SuggestionModelError ? failure : undefined;
+      noteGeneration({
+        outcome: modelError && modelError.kind !== "unavailable" ? "unavailable" : "error",
+        ...model ? { model: modelLabel(model) } : {},
+        detail: errorDetail(modelError ? modelError.cause : failure)
+      });
+      return {};
+    }
+    if (!model)
+      return {};
+    if (!allowed())
+      return ineligible();
+    const { text, ...outcome } = interpretReply(result.raw, lastUserText(messages), opts.maxChars);
+    if (!allowed())
+      return ineligible();
+    if (!text) {
+      noteGeneration({ ...outcome, model: modelLabel(model) });
+      return {};
+    }
+    noteGeneration({ ...outcome, model: modelLabel(model), chars: graphemeLength(text) });
+    return { suggestion: { sessionID, text, model: modelLabel(model) } };
+  } catch (error) {
+    if (signal.aborted)
+      return {};
+    if (syncing)
+      warnSync();
+    else
+      warnGeneration(error);
+    noteGeneration({
+      outcome: isNoSmallModel(error) ? "unavailable" : "error",
+      ...model ? { model: modelLabel(model) } : {},
+      detail: errorDetail(error)
+    });
+    return {};
+  } finally {
+    if (signal.aborted)
+      noteGeneration({ outcome: "aborted", ...model ? { model: modelLabel(model) } : {} });
+  }
+}
+
+// src/state.ts
+function initialGhostState(opts) {
+  return { enabled: opts.enabled, model: undefined, debug: false };
+}
+function createMemoryGhostState(initial) {
+  let state = { ...initial };
+  return {
+    get: () => state,
+    update: (mutation) => {
+      const draft = { ...state };
+      mutation(draft);
+      state = draft;
+    }
+  };
+}
+
 // src/gui/controller.ts
 var REQUEST_TIMEOUT_SECONDS = 20;
 var RPC_TIMEOUT_SECONDS = 30;
-var LOOKUP_TIMEOUT_MS = 5000;
 function sessionKey(session) {
   return `${session.serverId}
 ${session.id}`;
@@ -953,45 +1499,29 @@ function payload(response) {
     return body.data;
   return body;
 }
-function messageID(message, index) {
-  return typeof message.id === "string" && message.id ? message.id : `${message.type}:${index}`;
+function locationFor(session) {
+  return { directory: session.directory, serverId: session.serverId };
 }
-function lastTurnKey(messages) {
-  let lastAssistant;
-  for (let index = messages.length - 1;index >= 0; index--) {
-    const message = messages[index];
-    if (!message)
-      continue;
-    if (message.type === "assistant") {
-      lastAssistant ??= messageID(message, index);
-      continue;
-    }
-    if (message.type === "user")
-      return `${messageID(message, index)}:${lastAssistant ?? ""}`;
+function sessionPromptInfo(session) {
+  return {
+    ...session.providerId ? { model: { providerID: session.providerId } } : {},
+    ...session.agent ? { agent: session.agent } : {}
+  };
+}
+function getService(ctx, name) {
+  try {
+    const service = ctx.GetService(name);
+    return service && typeof service === "object" ? service : undefined;
+  } catch {
+    return;
   }
-  return;
-}
-function eventSessionID(data) {
-  if (!data || typeof data !== "object")
-    return;
-  const record = data;
-  const id = record.sessionID ?? record.sessionId ?? record.id;
-  return typeof id === "string" ? id : undefined;
-}
-function eventStatusType(data) {
-  if (!data || typeof data !== "object")
-    return;
-  const status = data.status;
-  if (!status || typeof status !== "object")
-    return;
-  const type = status.type;
-  return typeof type === "string" ? type : undefined;
 }
 function createGuiController(ctx) {
   const sessions = ctx.GetService("Sessions");
   const server = ctx.GetService("Server");
   const composer = ctx.GetService("Composer");
   const toast = ctx.GetService("Toast");
+  const dialog = getService(ctx, "Dialog");
   const opts = resolveOptions(ctx.options, parseDisabledPaths);
   const notify = (description, variant = "default") => toast.Show({ title: "Ghost", description, variant, duration: 8000 });
   const removed = removedOptionKeys(ctx.options);
@@ -1003,43 +1533,95 @@ function createGuiController(ctx) {
   const invalidPaths = invalidDisabledPaths(ctx.options, parseDisabledPaths);
   if (invalidPaths.length > 0)
     notify(`Invalid disabledPaths ignored: ${invalidPaths.join(", ")}`);
+  const storeService = getService(ctx, "Store");
+  const storeValue = storeService && typeof storeService.Value === "function" ? storeService.Value("state", initialGhostState(opts)) : undefined;
+  const stateStorage = storeValue ? {
+    get: () => storeValue.Get(),
+    update: (mutation) => {
+      const draft = { ...storeValue.Get() };
+      mutation(draft);
+      storeValue.Set(draft);
+    }
+  } : createMemoryGhostState(initialGhostState(opts));
   const fallbacks = createFallbacks();
   const missingModels = createMissingModels();
   const diagnostics = createDiagnostics();
-  const turnKeys = new Map;
+  const displayLog = createDiagnostics();
+  const usage = createUsage();
+  const turns = createTurnTracker();
   let disposed = false;
   let warned = false;
+  let syncWarned = false;
   let timer;
   let controller;
   let runId = 0;
   let suggestion;
+  let acceptedSuggestion;
   let lastGhost;
+  let disabledPaths = opts.disabledPaths;
   const currentSession = () => sessions.Routed();
   const currentKey = () => {
     const session = currentSession();
     return session ? sessionKey(session) : undefined;
   };
   const isCurrent = (session) => currentKey() === sessionKey(session);
-  const isDisabledSession = (session) => opts.disabledPaths.length > 0 && isDisabledDirectory(session.directory, opts.disabledPaths);
-  const canGenerate = (session) => !disposed && opts.enabled && !isDisabledSession(session) && isCurrent(session) && statusOf(session) === "idle";
+  const isDisabledSession = (session) => disabledPaths.length > 0 && isDisabledDirectory(session.directory, disabledPaths);
+  const canGenerate = (session) => !disposed && stateStorage.get().enabled && !isDisabledSession(session) && isCurrent(session) && statusOf(session) === "idle";
+  const note = (entry) => {
+    const recorded = diagnostics.record(entry);
+    if (stateStorage.get().debug && recorded.outcome !== "aborted")
+      notify(formatDiagnostic(recorded));
+    return recorded;
+  };
+  const displayTracker = createDisplayTracker(displayLog, usage, (entry) => {
+    if (stateStorage.get().debug)
+      notify(formatDiagnostic(entry));
+  });
+  const pickerOpen = () => composer.Picker?.() != null;
+  const displayStatusFor = (current) => {
+    const session = currentSession();
+    if (!session || current.sessionKey !== sessionKey(session))
+      return "session changed";
+    const status = statusOf(session);
+    if (status !== "idle")
+      return `session ${status}`;
+    if (!composer.Active())
+      return "no active composer";
+    if (composer.Composing())
+      return "composer composing";
+    if (pickerOpen())
+      return "composer picker open";
+    if (composer.Text() !== "")
+      return "composer not empty";
+    return "shown";
+  };
   const syncGhost = () => {
     if (disposed)
       return;
     const session = currentSession();
     const current = suggestion;
-    const ready = !!session && !!current && current.sessionKey === sessionKey(session) && statusOf(session) === "idle" && composer.Active() && !composer.Composing() && composer.Text() === "";
+    const ready = !!session && !!current && current.sessionKey === sessionKey(session) && statusOf(session) === "idle" && composer.Active() && !composer.Composing() && !pickerOpen() && composer.Text() === "";
     const desired = ready ? current.text : undefined;
-    if (desired === lastGhost)
-      return;
-    lastGhost = desired;
-    try {
-      if (desired)
-        composer.SetGhostText(desired, { kind: "suggestion" });
-      else
-        composer.ClearGhostText();
-    } catch (error) {
-      notify(`Ghost display failed: ${errorDetail(error)}`, "error");
+    let status = current ? displayStatusFor(current) : undefined;
+    if (desired !== lastGhost) {
+      lastGhost = desired;
+      try {
+        if (desired)
+          composer.SetGhostText(desired, { kind: "suggestion" });
+        else
+          composer.ClearGhostText();
+      } catch (error) {
+        status = "display failed";
+        notify(`Ghost display failed: ${errorDetail(error)}`, "error");
+      }
     }
+    displayTracker.track(current ? {
+      id: current,
+      sessionID: current.sessionID,
+      model: current.model,
+      chars: graphemeLength(current.text),
+      status: status ?? "hidden"
+    } : undefined);
   };
   const cancelPrediction = (clearSuggestion = true) => {
     clearTimeout(timer);
@@ -1058,186 +1640,147 @@ function createGuiController(ctx) {
     const message = error instanceof SuggestionModelError || error instanceof Error && /^(No suggestion model|No default small model|Invalid suggestion model)/.test(error.message) ? error.message : "Suggestions unavailable. Configure a supported model in the Ghost plugin options.";
     notify(message, "error");
   };
+  const resetWarning = () => {
+    warned = false;
+  };
+  const warnSync = () => {
+    if (disposed || syncWarned)
+      return;
+    syncWarned = true;
+    notify("Suggestions unavailable: session messages could not sync.", "error");
+  };
   const fetchMessages = async (session) => {
     const response = await server.RequestAsync("GET", `/api/session/${server.EncodeUri(session.id)}/message?order=desc&limit=${Math.max(30, opts.recentMessages + 5)}`, undefined, { server: session.serverId, directory: session.directory, timeout: REQUEST_TIMEOUT_SECONDS });
     const data = payload(response);
     return Array.isArray(data) ? [...data].reverse() : [];
   };
-  const fetchAgents = async (session) => {
+  const fetchAgentsAt = async (location) => {
     const response = await server.RequestAsync("GET", "/api/agent", undefined, {
-      server: session.serverId,
-      directory: session.directory,
+      server: location.serverId,
+      directory: location.directory,
       timeout: REQUEST_TIMEOUT_SECONDS
     });
     const data = payload(response);
     return Array.isArray(data) ? data : [];
   };
-  const fetchModels = async (session) => {
+  const fetchModelsAt = async (location, signal) => {
+    if (signal?.aborted)
+      return [];
     const response = await server.RequestAsync("GET", "/api/model", undefined, {
-      server: session.serverId,
-      directory: session.directory,
+      server: location.serverId,
+      directory: location.directory,
       timeout: REQUEST_TIMEOUT_SECONDS
     });
     const data = payload(response);
     return Array.isArray(data) ? data : [];
   };
-  const generate = async (session, signal, run) => {
-    if (!canGenerate(session))
+  const locationRef = (location) => ({ directory: location.directory });
+  const catalog = createCatalog({
+    model: {
+      list: async (input, requestOptions) => {
+        const location = {
+          directory: input?.location?.directory ?? "",
+          ...input?.location?.serverId ? { serverId: input.location.serverId } : {}
+        };
+        return { location: locationRef(location), data: await fetchModelsAt(location, requestOptions?.signal) };
+      },
+      default: async () => ({ location: locationRef({ directory: "" }), data: null })
+    }
+  });
+  const rpcGenerate = async (session, input, requestOptions) => {
+    if (requestOptions?.signal?.aborted)
+      throw requestOptions.signal.reason ?? new Error("Aborted");
+    const response = await server.RpcAsync("ghost", "generate", {
+      prompt: input.prompt,
+      model: {
+        providerID: input.model.providerID,
+        id: input.model.id,
+        ...input.model.variant ? { variant: input.model.variant } : {}
+      }
+    }, { server: session.serverId, directory: session.directory, timeout: RPC_TIMEOUT_SECONDS });
+    if (!response.ok) {
+      const error = new Error(response.error ?? `Ghost RPC failed (HTTP ${response.status})`);
+      error.statusCode = response.status;
+      throw error;
+    }
+    const body = response.json;
+    const text = body?.output?.text ?? body?.data?.text ?? body?.text;
+    if (typeof text !== "string")
+      throw new Error("Ghost RPC returned no text");
+    return { text };
+  };
+  const clientFor = (session) => {
+    const location = locationFor(session);
+    return {
+      model: {
+        list: async (_input, options) => ({
+          location: locationRef(location),
+          data: await fetchModelsAt(location, options?.signal)
+        }),
+        default: async (_args, options) => {
+          const models = await fetchModelsAt(location, options?.signal);
+          return {
+            location: locationRef(location),
+            data: session.providerId && session.modelId ? models.find((item) => item.providerID === session.providerId && item.id === session.modelId) ?? null : null
+          };
+        }
+      },
+      agent: { list: async () => ({ location: locationRef(location), data: await fetchAgentsAt(location) }) },
+      generate: { text: (input, options) => rpcGenerate(session, input, options) }
+    };
+  };
+  const rawDisabledPaths = Array.isArray(ctx.options.disabledPaths) ? ctx.options.disabledPaths.filter((value) => typeof value === "string") : [];
+  let pathResolution = Promise.resolve();
+  const resolveDisabledPaths = async () => {
+    if (rawDisabledPaths.length === 0)
       return;
-    let model;
-    let failure;
-    let syncing = true;
-    const started = Date.now();
-    const stages = {};
-    const note = (entry) => diagnostics.record(entry);
     try {
-      const messages = await fetchMessages(session);
-      if (signal.aborted || run !== runId || !canGenerate(session))
-        return;
-      const turnKey = lastTurnKey(messages);
-      if (!turnKey || turnKeys.get(sessionKey(session)) === turnKey)
-        return;
-      turnKeys.set(sessionKey(session), turnKey);
-      syncing = false;
-      if (suggestion) {
-        suggestion = undefined;
+      const response = await server.RpcAsync("ghost", "resolvePaths", { paths: rawDisabledPaths }, { timeout: RPC_TIMEOUT_SECONDS });
+      const body = response.ok ? response.json : undefined;
+      const output = body?.output ?? body?.data ?? body;
+      if (output && Array.isArray(output.paths)) {
+        disabledPaths = output.paths.filter((value) => typeof value === "string");
         syncGhost();
       }
-      const transcript = buildTranscript(messages, opts.recentMessages);
-      if (!transcript)
-        return;
-      const [agents, models] = await Promise.all([fetchAgents(session), fetchModels(session)]);
-      if (signal.aborted || run !== runId || !canGenerate(session))
-        return;
-      const client = {
-        model: {
-          list: async () => ({ data: models }),
-          default: async () => ({
-            data: session.providerId && session.modelId ? models.find((item) => item.providerID === session.providerId && item.id === session.modelId) ?? null : null
-          })
-        },
-        agent: { list: async () => ({ data: agents }) }
-      };
-      const catalog = createCatalog(client);
-      const location = { directory: session.directory };
-      const explicit = suggestionModel(undefined, opts.model);
-      const modelStart = Date.now();
-      model = await withTimeout((current) => explicit ? resolveExplicitModel(client, location, current, explicit, catalog) : resolveSmallModel(client, location, current, {
-        ...session.providerId ? { model: { providerID: session.providerId } } : {},
-        ...session.agent ? { agent: session.agent } : {}
-      }, catalog), signal, LOOKUP_TIMEOUT_MS).catch((error) => {
-        const timedOut = error instanceof TimeoutError;
-        if (signal.aborted || !timedOut && !isNoSmallModel(error))
-          throw error;
-        if (!explicit && opts.fallbackModels.length === 0)
-          throw error;
-        if (!explicit)
-          return;
-        const { literalID: _, ...spec } = explicit;
-        return spec;
-      });
-      stages.modelMs = Date.now() - modelStart;
-      if (signal.aborted || run !== runId || !canGenerate(session))
-        return;
-      if (!model && opts.fallbackModels.length === 0) {
-        note({ sessionID: session.id, outcome: "unavailable", detail: "model catalog is empty" });
-        return;
-      }
-      const prompt = suggestionPrompt(opts.system, transcript, opts.maxChars);
-      const generateClient = {
-        generate: {
-          text: async (input, requestOptions) => {
-            if (requestOptions?.signal?.aborted)
-              throw requestOptions.signal.reason ?? new Error("Aborted");
-            const response = await server.RpcAsync("ghost", "generate", {
-              prompt: input.prompt,
-              model: {
-                providerID: input.model.providerID,
-                id: input.model.id,
-                ...input.model.variant ? { variant: input.model.variant } : {}
-              }
-            }, { server: session.serverId, directory: session.directory, timeout: RPC_TIMEOUT_SECONDS });
-            if (!response.ok) {
-              const error = new Error(response.error ?? `Ghost RPC failed (HTTP ${response.status})`);
-              error.statusCode = response.status;
-              throw error;
-            }
-            const body = response.json;
-            const text = body?.output?.text ?? body?.data?.text ?? body?.text;
-            if (typeof text !== "string")
-              throw new Error("Ghost RPC returned no text");
-            return { text };
-          }
+    } catch {}
+  };
+  const generate = async (session, signal, run) => {
+    await pathResolution;
+    if (signal.aborted || run !== runId || !canGenerate(session))
+      return;
+    const result = await runSuggestion({
+      sessionID: session.id,
+      location: locationFor(session),
+      session: sessionPromptInfo(session),
+      opts,
+      modelOverride: stateStorage.get().model,
+      client: clientFor(session),
+      catalog,
+      fallbacks,
+      missingModels,
+      signal,
+      allowed: () => !disposed && run === runId && canGenerate(session),
+      loadMessages: () => fetchMessages(session),
+      claimTurn: (messages) => turns.claim(sessionKey(session), messages),
+      onNewTurn: () => {
+        if (suggestion) {
+          suggestion = undefined;
+          syncGhost();
         }
-      };
-      const generationStart = Date.now();
-      const result = await runGenerationPipeline({
-        client: generateClient,
-        prompt,
-        primary: model,
-        fallbacks,
-        fallbackModels: opts.fallbackModels,
-        location,
-        signal,
-        allowed: () => canGenerate(session),
-        resolveCandidate: (candidate, current) => resolveExplicitModel(client, location, current, candidate, catalog),
-        listed: (selected, current) => catalogLists(catalog, location, selected, current),
-        missing: missingModels.at(location)
-      });
-      stages.generationMs = Date.now() - generationStart;
-      failure = result.failure;
-      model = result.model ?? model;
-      if (signal.aborted || run !== runId)
-        return;
-      if (failure)
-        warnGeneration(failure);
-      if (failure || !model || !result.raw) {
-        note({
-          sessionID: session.id,
-          outcome: failure ? "error" : "empty",
-          ...model ? { model: modelLabel(model) } : {},
-          durationMs: Date.now() - started,
-          stages,
-          ...failure ? { detail: errorDetail(failure) } : {}
-        });
-        return;
-      }
-      const { text, ...outcome } = interpretReply(result.raw, lastUserText(messages), opts.maxChars);
-      if (!text || !canGenerate(session)) {
-        note({
-          sessionID: session.id,
-          outcome: text ? "aborted" : outcome.outcome,
-          model: modelLabel(model),
-          durationMs: Date.now() - started,
-          stages
-        });
-        return;
-      }
-      suggestion = { sessionKey: sessionKey(session), sessionID: session.id, text, model: modelLabel(model) };
-      note({ sessionID: session.id, ...outcome, model: modelLabel(model), durationMs: Date.now() - started, stages, chars: graphemeLength(text) });
+      },
+      record: note,
+      warnGeneration,
+      warnSync
+    });
+    if (signal.aborted || run !== runId)
+      return;
+    if (result.suggestion) {
+      suggestion = { sessionKey: sessionKey(session), ...result.suggestion };
       syncGhost();
-    } catch (error) {
-      if (signal.aborted) {
-        note({ sessionID: session.id, outcome: "aborted", ...model ? { model: modelLabel(model) } : {} });
-        return;
-      }
-      if (syncing) {
-        if (!disposed)
-          notify("Suggestions unavailable: session messages could not be loaded.", "error");
-      } else
-        warnGeneration(error);
-      note({
-        sessionID: session.id,
-        outcome: isNoSmallModel(error) ? "unavailable" : "error",
-        ...model ? { model: modelLabel(model) } : {},
-        durationMs: Date.now() - started,
-        stages,
-        detail: errorDetail(error)
-      });
     }
   };
   const predict = async (session) => {
-    if (!canGenerate(session))
+    if (disposed || !stateStorage.get().enabled || !isCurrent(session) || statusOf(session) !== "idle")
       return;
     cancelPrediction(false);
     const run = ++runId;
@@ -1251,7 +1794,7 @@ function createGuiController(ctx) {
     }
   };
   const schedulePrediction = (session) => {
-    if (!canGenerate(session))
+    if (disposed || !stateStorage.get().enabled || !isCurrent(session) || statusOf(session) !== "idle")
       return;
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -1260,12 +1803,14 @@ function createGuiController(ctx) {
     }, opts.idleDelayMs);
   };
   const canAccept = (session = currentSession()) => {
-    if (disposed || !session)
+    if (disposed || !stateStorage.get().enabled || !session)
+      return false;
+    if (dialog?.AnyOpen?.())
       return false;
     const current = suggestion;
     if (!current || current.sessionKey !== sessionKey(session))
       return false;
-    if (statusOf(session) !== "idle" || !composer.Active() || composer.Text() !== "")
+    if (statusOf(session) !== "idle" || !composer.Active() || composer.Composing() || pickerOpen() || composer.Text() !== "")
       return false;
     return true;
   };
@@ -1279,6 +1824,10 @@ function createGuiController(ctx) {
     if (!current)
       return false;
     try {
+      if (acceptedSuggestion !== current) {
+        acceptedSuggestion = current;
+        usage.count(current.model, "accepted");
+      }
       composer.InsertText(current.text);
       composer.Focus();
       composer.ClearGhostText();
@@ -1289,22 +1838,97 @@ function createGuiController(ctx) {
       return false;
     }
   };
+  const checkModels = async (signal) => {
+    await pathResolution;
+    const session = currentSession();
+    if (!session)
+      return ["Open a session before running /suggest doctor."];
+    if (isDisabledSession(session))
+      return ["Suggestions are disabled for this directory."];
+    const allowed = () => !disposed && isCurrent(session) && !isDisabledSession(session);
+    return checkModelAvailability({
+      opts,
+      modelOverride: stateStorage.get().model,
+      location: locationFor(session),
+      session: sessionPromptInfo(session),
+      client: clientFor(session),
+      catalog,
+      missingModels,
+      fallbacks,
+      signal,
+      allowed,
+      stop: () => isDisabledSession(session) ? ["Suggestions are disabled for this directory."] : []
+    });
+  };
+  const commands = createSuggestCommands({
+    options: opts,
+    state: stateStorage,
+    catalog,
+    missingModels,
+    fallbacks,
+    usage,
+    diagnostics,
+    displayLog,
+    location: () => {
+      const session = currentSession();
+      return session ? locationFor(session) : {};
+    },
+    live: () => {
+      const session = currentSession();
+      const current = suggestion;
+      return [
+        `route ${session ? "session" : "home"}`,
+        `suggestion ${current ? `retained (${graphemeLength(current.text)} chars)` : "none"}`,
+        `display ${current ? displayStatusFor(current) : "n/a"}`,
+        `focused ${composer.Active() ? composer.Focused() ? "yes" : "no" : "n/a"}`,
+        `mode ${composer.Active() ? "composer" : "no composer"}`
+      ].join(`
+`);
+    },
+    toast: (message, variant) => notify(message, variant === "warning" ? "error" : "default"),
+    alert: async (title, message) => {
+      if (dialog?.AlertAsync)
+        await dialog.AlertAsync({ title, body: message });
+      else
+        notify(`${title}: ${message}`);
+    },
+    clearSuggestion: () => cancelPrediction(),
+    onEnabled: () => {
+      const session = currentSession();
+      if (session)
+        predict(session);
+    },
+    resetWarning,
+    doctor: checkModels
+  });
+  opts.acceptKeys.forEach((key, index) => {
+    const id = index === 0 ? "accept" : `accept-${key}`;
+    ctx.AddCommand({
+      id,
+      title: "Accept Ghost suggestion",
+      description: "Fill the empty composer with the predicted next message",
+      section: "prompt",
+      bind: key,
+      editable: true,
+      ...index > 0 ? { hidden: true } : {},
+      enabled: () => canAccept(sessions.Routed()),
+      run: () => accept(true) ? undefined : false
+    });
+  });
   ctx.AddCommand({
-    id: "accept",
-    title: "Accept Ghost suggestion",
-    description: "Fill the empty composer with the predicted next message",
+    id: "suggest",
+    title: "Prompt suggestions",
+    description: "Toggle, configure, debug or check Ghost prompt suggestions",
     section: "prompt",
-    bind: opts.acceptKeys[0] ?? "tab",
-    editable: true,
-    enabled: () => canAccept(sessions.Routed()),
-    run: () => accept(true) ? undefined : false
+    slash: { name: "suggest", arguments: true },
+    run: (input) => commands.run(input)
   });
   const onExecutionStarted = (session) => {
     if (isCurrent(session))
       cancelPrediction();
   };
   sessions.RoutedChanged.Connect(() => {
-    turnKeys.clear();
+    commands.abortDoctor();
     cancelPrediction();
     syncGhost();
   });
@@ -1321,45 +1945,37 @@ function createGuiController(ctx) {
   });
   composer.TextChanged.Connect(() => syncGhost());
   composer.FocusChanged.Connect(() => syncGhost());
+  composer.PickerChanged?.Connect(() => syncGhost());
   server.OnEvent("session.", { server: "*" }).Connect((event) => {
     const session = sessions.Routed();
     if (!session || event.serverId !== session.serverId)
       return;
     if (eventSessionID(event.data) !== session.id)
       return;
-    switch (event.type) {
-      case "session.execution.started":
-      case "session.compaction.started":
-      case "session.revert.staged":
-      case "session.revert.committed":
-        onExecutionStarted(session);
-        return;
-      case "session.revert.cleared":
-      case "session.execution.succeeded":
-      case "session.execution.interrupted":
-      case "session.execution.failed":
-      case "session.compaction.ended":
-      case "session.idle":
-        schedulePrediction(session);
-        return;
-      case "session.status": {
-        const type = eventStatusType(event.data);
-        if (type === "busy")
-          cancelPrediction();
-        else if (type === "idle")
-          schedulePrediction(session);
-        return;
-      }
-      case "session.deleted":
-        cancelPrediction();
-        return;
-    }
+    const action = sessionEventAction(event.type, event.data);
+    if (action.type === "cancel")
+      onExecutionStarted(session);
+    else if (action.type === "deleted") {
+      turns.clear();
+      cancelPrediction();
+    } else if (action.type === "schedule")
+      schedulePrediction(session);
   });
+  pathResolution = resolveDisabledPaths();
+  if (storeValue?.Changed) {
+    storeValue.Changed.Connect(() => {
+      if (!stateStorage.get().enabled)
+        cancelPrediction();
+      else
+        syncGhost();
+    });
+  }
   const dispose = () => {
     if (disposed)
       return;
     disposed = true;
-    turnKeys.clear();
+    commands.abortDoctor();
+    turns.clear();
     cancelPrediction(false);
     suggestion = undefined;
     if (lastGhost !== undefined) {

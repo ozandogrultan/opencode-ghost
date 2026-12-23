@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin"
-import { GhostRpc, isGhostGenerateInput } from "./rpc"
+import { parseDisabledPaths } from "./paths"
+import { GhostRpc, isGhostGenerateInput, isGhostResolvePathsInput } from "./rpc"
 
 export default Plugin.define({
   id: "ghost",
@@ -21,6 +22,10 @@ export default Plugin.define({
           ? await ctx.experimental.generate.text(request, options)
           : await ctx.generate.text(request, options)
         return { text: result.text ?? "" }
+      },
+      resolvePaths: async (input) => {
+        if (!isGhostResolvePathsInput(input)) throw new Error("Invalid Ghost resolvePaths input")
+        return parseDisabledPaths(input.paths)
       },
     })
   },
