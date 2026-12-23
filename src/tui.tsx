@@ -499,6 +499,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
       ]
     }
     const offConfig = context.data.on("config.updated", () => scheduleOptionsReload())
+    optionsReloadTimers = [
+      setTimeout(() => void fetchReloadedOptions(), 100),
+      setTimeout(() => void fetchReloadedOptions(), 500),
+    ]
 
     const acceptLayer = () => {
       optionsRevision()
@@ -506,7 +510,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
         opts.acceptKeys.map((key) => acceptCommand(key, () => {
           const route = context.ui.router.current()
           return route.type === "session" ? route.sessionID : undefined
-        }, () => suggestion()?.sessionID, act, canAccept)),
+        }, () => suggestion()?.sessionID, (sessionID) => opts.acceptKeys.includes(key) && act(sessionID), (sessionID) => opts.acceptKeys.includes(key) && canAccept(sessionID))),
       )
     }
     const suggestLayer = () => ghostSuggestLayer(state.enabled, (input) => commands.run(input))

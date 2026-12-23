@@ -173,21 +173,15 @@ as editable text; it is never submitted automatically. Typing hides the ghost
 and emptying the composer restores it without another model call, including
 after accepting the suggestion and deleting or undoing that text.
 
-Desktop limitations in this first cut:
+Desktop shares the TUI's options, `/suggest` commands (`log`, `doctor`,
+`debug`, `model`, `reset`, toggle), persisted settings, per-session suggestions,
+background completions, revert handling and live config reload. All configured
+`acceptKeys` entries are bound, and `disabledPaths` are resolved by the server
+(`~/...` expansion and symlink canonicalization work on Desktop too).
 
-- Desktop exposes one keybind slot per command, so only the first `acceptKeys`
-  entry is bound there. Default `["tab", "right"]` means `Tab` accepts and the
-  right arrow does not.
-- Desktop has no `/suggest` commands, persistence, debug/log dialogs or
-  `doctor` probe. Configure `enabled`, `model`, `fallbackModels`,
-  `disabledPaths`, `acceptKeys`, `maxChars`, `idleDelayMs`, `recentMessages`
-  and `system` through plugin options; errors appear as a Ghost toast once per
-  load.
-- `disabledPaths` entries on Desktop must be absolute paths; `~/...` expansion
-  and symlink canonicalization are only available in the TUI plugin.
-- The Desktop plugin is experimental and targets GUI plugin contract 1.22.
-  Suggestions depend on the Desktop build exposing the model catalog, message
-  history, composer ghost text, and server RPC services used here.
+The Desktop plugin is experimental and targets GUI plugin contract 1.22.
+Suggestions depend on the Desktop build exposing the model catalog, message
+history, composer ghost text, and server RPC services used here.
 
 ## Options
 
@@ -196,8 +190,8 @@ Desktop limitations in this first cut:
 | `enabled`        | `boolean`  | `true`              | Initial state; `/suggest` toggles it at runtime (persisted).  |
 | `model`          | `string`   | OpenCode small default | Explicit `provider/model` or `provider/model@variant` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
 | `fallbackModels` | `string[]` | `[]` | Ordered backup models, each with an optional `@variant`. Only list providers you trust with the recent conversation. |
-| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...` in the TUI; use absolute paths on Desktop. |
-| `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. Desktop binds only the first entry. |
+| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...` and symlink canonicalization (resolved by the server on Desktop). |
+| `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
 | `recentMessages` | `number`   | `10`                | How many recent messages feed the suggestion prompt. The newest message and your last three are kept first. |

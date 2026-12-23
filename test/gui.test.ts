@@ -650,6 +650,36 @@ test("Desktop follows shared session event policy", async () => {
   }
 })
 
+test("Desktop ignores duplicate completion scheduling while a prediction is in flight", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const gate = deferred<void>()
+  h.setRpcGate(gate)
+  try {
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(1)
+
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(1)
+
+    gate.resolve()
+    await tick(30)
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    gate.resolve()
+    h.controller.dispose()
+  }
+})
+
 test("Desktop keeps suggestions per session and generates for background completions", async () => {
   const h = harness({ idleDelayMs: 0 })
   const first = h.session

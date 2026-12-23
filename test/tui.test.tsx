@@ -1392,6 +1392,8 @@ test("TUI reloads plugin options after config.updated", async () => {
     await tick(180)
     expect(models.at(-1)).toEqual({ providerID: "other", id: "model" })
     expect(harness.commands.has("ghost.accept.ctrl+enter")).toBe(true)
+    const stale = harness.commands.get("ghost.accept.tab")!
+    expect(typeof stale.enabled === "function" ? stale.enabled() : stale.enabled).toBe(false)
     expect(harness.listenerCount("config.updated")).toBe(1)
   } finally {
     harness.unload()

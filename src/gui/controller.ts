@@ -476,7 +476,10 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
       clearTimeout(prediction.timer)
       prediction.timer = undefined
     }
-    prediction.controller?.abort()
+    if (prediction.controller !== undefined) {
+      prediction.controller.abort()
+      turns.clear(key)
+    }
     const run = ++prediction.runId
     const current = new AbortController()
     prediction.controller = current
@@ -492,6 +495,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     const live = latestSession(session)
     const key = sessionKey(live)
     const prediction = predictionFor(key)
+    if (prediction.controller !== undefined) return
     if (prediction.timer !== undefined) clearTimeout(prediction.timer)
     prediction.timer = setTimeout(() => {
       prediction.timer = undefined
