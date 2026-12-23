@@ -642,6 +642,30 @@ test("revert clears and blocks suggestions until the revert is cleared", async (
   }
 })
 
+test("a new execution resumes suggestions after a staged revert", async () => {
+  const harness = boot()
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "run the new test suite" }
+    }
+    harness.emit("session.execution.succeeded", { id: "revert-new-1", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(1)
+    harness.emit("session.revert.staged", { id: "revert-new-stage", data: { sessionID: "session-a", revert: { messageID: "a1" } } })
+    await tick(1)
+    harness.emit("session.execution.started", { id: "revert-new-started", data: { sessionID: "session-a" } })
+    harness.emit("session.execution.succeeded", { id: "revert-new-2", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(2)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+  } finally {
+    harness.unload()
+  }
+})
+
 test("/suggest toggle disables and clears the suggestion, then re-enabling generates again", async () => {
   const harness = boot()
   try {

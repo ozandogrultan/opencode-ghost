@@ -208,6 +208,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
         const sessionID = eventSessionID(event.data)
         if (!sessionID) return
         if (action.type === "cancel") {
+          if (type === "session.execution.started") reverted.delete(sessionID)
           cancelSuggestion(sessionID)
           return
         }

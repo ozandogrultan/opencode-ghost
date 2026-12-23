@@ -728,8 +728,10 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     const session = findSession(sessionID, event.serverId)
     if (!session) return
     const key = sessionKey(session)
-    if (action.type === "cancel") onExecutionStarted(session)
-    else if (action.type === "revert") {
+    if (action.type === "cancel") {
+      if (event.type === "session.execution.started") reverted.delete(key)
+      onExecutionStarted(session)
+    } else if (action.type === "revert") {
       reverted.add(key)
       turns.clear(key)
       cancelPredictionForKey(key)

@@ -780,6 +780,31 @@ test("Desktop clears and blocks suggestions while a session is reverted", async 
   }
 })
 
+test("Desktop resumes suggestions after a new execution replaces a staged revert", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const fire = (type: string, data: unknown) =>
+    h.serverEvents.fire({ type, serverId: "local", data })
+  try {
+    fire("session.execution.succeeded", { sessionID: "session-1" })
+    await tick(20)
+    expect(h.ghost).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(1)
+
+    fire("session.revert.staged", { sessionID: "session-1", revert: { messageID: "a-0" } })
+    expect(h.ghost).toBeUndefined()
+
+    h.updateSession({ revert: undefined })
+    fire("session.execution.started", { sessionID: "session-1" })
+    h.setMessages(turnMessages("revert-replaced"))
+    fire("session.execution.succeeded", { sessionID: "session-1" })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    h.controller.dispose()
+  }
+})
+
 test("Desktop reloads plugin options after config.updated", async () => {
   const h = harness({ idleDelayMs: 0 })
   try {

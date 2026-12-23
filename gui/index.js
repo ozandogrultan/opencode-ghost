@@ -2138,9 +2138,11 @@ ${sessionID}` : undefined;
     if (!session)
       return;
     const key = sessionKey(session);
-    if (action.type === "cancel")
+    if (action.type === "cancel") {
+      if (event.type === "session.execution.started")
+        reverted.delete(key);
       onExecutionStarted(session);
-    else if (action.type === "revert") {
+    } else if (action.type === "revert") {
       reverted.add(key);
       turns.clear(key);
       cancelPredictionForKey(key);
