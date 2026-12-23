@@ -865,6 +865,57 @@ test("accept layer has no target and its commands are enabled only for an eligib
   }
 })
 
+test("accepted suggestion returns when the composer is emptied or undone", async () => {
+  const harness = boot()
+  let editor!: TextareaRenderable
+  const claim = harness.slots.claims[0] as { render: (input: object) => JSX.Element }
+  const composer = await testRender(() => (
+    <box>
+      <textarea ref={(node: TextareaRenderable) => { editor = node }} />
+      {claim.render({ sessionID: "session-a", mode: "normal" })}
+    </box>
+  ))
+  const frame = () => harness.frame.callback!(0)
+  const log = async () => {
+    await harness.dispatchSuggest("log")
+    return harness.lastAlert()?.message ?? ""
+  }
+  try {
+    let generations = 0
+    harness.clientState.generateText = async () => {
+      generations++
+      return { text: "run the new test suite" }
+    }
+    Object.assign(editor, { getClipboardText: () => "" })
+    editor.focus()
+    Object.assign(harness.context.renderer, { currentFocusedEditor: editor })
+    harness.emit("session.execution.succeeded", { id: "retain-1", data: { sessionID: "session-a" } })
+    await tick(40)
+    await frame()
+    const accept = harness.commands.get("ghost.accept.tab")!
+    const enabled = accept.enabled as () => boolean
+    expect(enabled()).toBe(true)
+    expect(accept.run()).not.toBe(false)
+    expect(editor.plainText).toBe("run the new test suite")
+
+    editor.undo()
+    expect(editor.plainText).toBe("")
+    await frame()
+    expect(enabled()).toBe(true)
+    expect(accept.run()).not.toBe(false)
+    expect(editor.plainText).toBe("run the new test suite")
+
+    editor.setText("")
+    await frame()
+    expect(enabled()).toBe(true)
+    expect(generations).toBe(1)
+    expect(await log()).toContain("stub/suggest 1/1 accepted (100%)")
+  } finally {
+    composer.renderer.destroy()
+    harness.unload()
+  }
+})
+
 test("a suggestion counts as shown once and as accepted when inserted", async () => {
   const harness = boot()
   let editor!: TextareaRenderable

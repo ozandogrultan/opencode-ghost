@@ -235,6 +235,15 @@ test("shows ghost text after a finished turn, hides while typing, restores when 
     expect(h.text).toBe("run the tests")
     expect(h.ghost).toBeUndefined()
     expect(enabled(h.commands[0])).toBe(false)
+
+    h.text = "edited after accepting"
+    expect(h.ghost).toBeUndefined()
+    h.text = ""
+    expect(h.ghost).toBe("run the tests")
+    expect(enabled(h.commands[0])).toBe(true)
+    expect(h.commands[0]?.run()).toBeUndefined()
+    expect(h.text).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(1)
   } finally {
     h.controller.dispose()
   }

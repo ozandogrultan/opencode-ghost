@@ -259,6 +259,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
     const displayLog = createDiagnostics()
     const usage = createUsage()
     let counted: Suggestion | undefined
+    let accepted: Suggestion | undefined
     let lastDisplay: string | undefined
     let frameError: string | undefined
 
@@ -281,6 +282,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
     const trackDisplay = (current: Suggestion | undefined, view?: ReturnType<typeof inspect>) => {
       if (!current) {
         counted = undefined
+        accepted = undefined
         lastDisplay = undefined
         return
       }
@@ -356,9 +358,11 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
       const { editor, normal } = getComposer(sessionID)
       if (!inline.visible(editor, current.text) || !isComposerEmpty(sessionID)) return false
       if (!composerAction(editor, () => context.renderer.currentFocusedEditor, context.keymap.mode.current(), normal, canGenerate(sessionID), current.text)) return false
-      usage.count(current.model, "accepted")
+      if (accepted !== current) {
+        accepted = current
+        usage.count(current.model, "accepted")
+      }
       inline.clear()
-      setSuggestion(undefined)
       return true
     }
 

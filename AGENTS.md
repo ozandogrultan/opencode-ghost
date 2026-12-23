@@ -106,9 +106,10 @@ bash scripts/changelog.sh check
   inserts editable text and never submits it.
 - **Retain only one suggestion.** Typing/pasting aborts pending generation and
   hides the preview without discarding the completed suggestion. Emptying the
-  composer restores it without generation; focus changes never generate.
-  Acceptance, new turns, session changes, disabling, model changes and unload
-  clear the retained value. Keep text bounded by `maxChars` and no session history.
+  composer restores it without generation, including after accepting the ghost
+  and deleting or undoing the inserted text; focus changes never generate. New
+  turns, session changes, disabling, model changes and unload clear the retained
+  value. Keep text bounded by `maxChars` and no session history.
 
 ## Verifying
 

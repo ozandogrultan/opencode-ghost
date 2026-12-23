@@ -40,7 +40,8 @@ package through its `./gui-experimental` export ([Desktop details](#opencode-des
   or submit the ghost. Acceptance never replaces a draft or touches the clipboard.
 - **Hides as you type.** Typing and pasting abort pending generation and hide the
   preview. Emptying the composer restores the same suggestion without another
-  API call; focus changes also reuse it. Navigation keys leave it intact.
+  API call, including after accepting it, deleting the accepted text, or undoing
+  in the composer; focus changes also reuse it. Navigation keys leave it intact.
 - **`/suggest` controls it.** Toggle suggestions, set a runtime model override,
   run a minimal model check, reset retry state, or inspect live state and
   diagnostics; settings persist via the plugin's storage.
@@ -169,7 +170,8 @@ On first load OpenCode Desktop asks you to allow the `Ghost` plugin
 finishes, the suggestion appears as dimmed inline ghost text in the active
 empty composer. Press the first `acceptKeys` entry (default `Tab`) to insert it
 as editable text; it is never submitted automatically. Typing hides the ghost
-and emptying the composer restores it without another model call.
+and emptying the composer restores it without another model call, including
+after accepting the suggestion and deleting or undoing that text.
 
 Desktop limitations in this first cut:
 
@@ -330,8 +332,9 @@ prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
 - Typing, pasting, undo/redo, leaving the session, a new execution, disabling and unloading cancel
   pending generation. Duplicate completion events do not generate again.
 - Retains only one suggestion, bounded by `maxChars`, for the visible session.
-  Acceptance, a new turn, session changes, disabling, model changes and unloading
-  discard it.
+  Accepting inserts it without discarding it, so emptying the composer (by
+  deleting or undoing the accepted text) shows the same ghost again. A new turn,
+  session changes, disabling, model changes and unloading discard it.
 
 ## Debugging
 

@@ -413,7 +413,6 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
       composer.Focus()
       composer.ClearGhostText()
       lastGhost = undefined
-      suggestion = undefined
       return true
     } catch (error) {
       notify(`Ghost insert failed: ${errorDetail(error)}`, "error")
