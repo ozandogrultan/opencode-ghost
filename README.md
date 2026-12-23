@@ -23,6 +23,9 @@ the Desktop GUI plugin and the shared server RPC it uses.
 <p align="center">
   <img src="assets/demo.gif" alt="ghost: a next-prompt suggestion appears in the empty composer and Tab accepts it" width="800">
 </p>
+<p align="center">
+  <img src="assets/desktop.gif" alt="ghost in OpenCode Desktop: a next-prompt suggestion appears in the composer and Tab accepts it" width="800">
+</p>
 
 **Install:** add `"opencode-ghost"` to `plugins` in `~/.config/opencode/cli.json`
 and restart opencode ([details](#install)). OpenCode Desktop loads the same
