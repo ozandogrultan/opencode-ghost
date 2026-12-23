@@ -25,6 +25,7 @@ function makeClient() {
     modelDefault: async (): Promise<{ data: unknown }> => ({ data: stubModel }),
     agentList: async (): Promise<{ data: unknown[] }> => ({ data: [] }),
     generateText: async (): Promise<{ text?: string }> => ({ text: "run the new test suite" }),
+    rpcCall: async (_input: unknown): Promise<{ output?: unknown }> => ({ output: {} }),
   }
   const client = {
     generate: { text: (...args: unknown[]) => state.generateText(...(args as [])) },
@@ -33,6 +34,7 @@ function makeClient() {
       default: (...args: unknown[]) => state.modelDefault(...(args as [])),
     },
     agent: { list: (...args: unknown[]) => state.agentList(...(args as [])) },
+    rpc: { call: (input: unknown) => state.rpcCall(input) },
   }
   return { client, state }
 }
@@ -455,8 +457,8 @@ test("the next turn is not silenced after every model was not found during start
     harness.unload()
   }
 })
-test("a retry pause ends without another request when the session becomes ineligible", async () => {
-  for (const change of ["disabled", "route"] as const) {
+test("a retry pause stops when the session is disabled but continues in the background after a route switch", async () => {
+  for (const [change, expected] of [["disabled", 4], ["route", 5]] as const) {
     const harness = boot(100, 40, createGhostPlugin([60]), { ...startupModels, disabledPaths: ["/private-project"] })
     try {
       const calls = providersStarting(harness, 4)
@@ -466,7 +468,7 @@ test("a retry pause ends without another request when the session becomes inelig
       if (change === "disabled") harness.sessions.get("session-a")!.location = { directory: "/private-project" }
       else harness.setRoute({ type: "session", sessionID: "session-b" })
       await tick(100)
-      expect(calls).toHaveLength(4)
+      expect(calls).toHaveLength(expected)
     } finally {
       harness.unload()
     }
@@ -572,7 +574,7 @@ test("execution start cancels a pending generation for the current session but n
   }
 })
 
-test("switching the active session clears a retained suggestion", async () => {
+test("switching the active session keeps per-session suggestions", async () => {
   const harness = boot()
   try {
     harness.emit("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
@@ -583,6 +585,58 @@ test("switching the active session clears a retained suggestion", async () => {
     await tick(1)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion none")
+    harness.setRoute({ type: "session", sessionID: "session-a" })
+    await tick(1)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("a background session completion generates a suggestion while another session is focused", async () => {
+  const harness = boot()
+  try {
+    harness.emit("session.execution.succeeded", { id: "bg-1", data: { sessionID: "session-b" } })
+    await tick(30)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion none")
+    harness.setRoute({ type: "session", sessionID: "session-b" })
+    await tick(1)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("revert clears and blocks suggestions until the revert is cleared", async () => {
+  const harness = boot()
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "run the new test suite" }
+    }
+    harness.emit("session.execution.succeeded", { id: "revert-1", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(1)
+    harness.emit("session.revert.staged", { id: "revert-stage", data: { sessionID: "session-a", revert: { messageID: "a1" } } })
+    await tick(1)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion none")
+
+    harness.emit("session.execution.succeeded", { id: "revert-2", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(1)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion none")
+
+    harness.emit("session.revert.cleared", { id: "revert-clear", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(2)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
   } finally {
     harness.unload()
   }
@@ -1308,5 +1362,39 @@ test("TUI subscribes to the same session events as Desktop and removes listeners
   } finally {
     harness.unload()
     for (const type of GHOST_SESSION_EVENTS) expect(harness.listenerCount(type)).toBe(0)
+  }
+})
+
+
+test("TUI reloads plugin options after config.updated", async () => {
+  const harness = boot()
+  const models: unknown[] = []
+  try {
+    harness.clientState.generateText = async (...args: unknown[]) => {
+      models.push((args[0] as { model: unknown }).model)
+      return { text: "run the new test suite" }
+    }
+    harness.emit("session.execution.succeeded", { id: "config-initial", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(models).toEqual([{ providerID: "stub", id: "suggest" }])
+
+    harness.clientState.rpcCall = async () => ({
+      output: {
+        options: {
+          model: "other/model",
+          idleDelayMs: 5,
+          acceptKeys: ["ctrl+enter"],
+          maxChars: 200,
+        },
+      },
+    })
+    harness.emit("config.updated", {})
+    await tick(180)
+    expect(models.at(-1)).toEqual({ providerID: "other", id: "model" })
+    expect(harness.commands.has("ghost.accept.ctrl+enter")).toBe(true)
+    expect(harness.listenerCount("config.updated")).toBe(1)
+  } finally {
+    harness.unload()
+    expect(harness.listenerCount("config.updated")).toBe(0)
   }
 })

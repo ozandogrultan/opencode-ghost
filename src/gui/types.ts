@@ -17,6 +17,7 @@ export type GuiSession = {
   status?: GuiSessionStatus
   providerId?: string
   modelId?: string
+  revert?: unknown
 }
 
 export type GuiServerResponse<T = unknown> = {
@@ -41,6 +42,7 @@ export type GuiRequestOptions = {
 
 export type GuiSessionsService = {
   Routed(): GuiSession | null
+  Get?(sessionId: string, server?: string): GuiSession | null
   readonly Changed: GuiSignal<[GuiSession]>
   readonly RoutedChanged: GuiSignal<[GuiSession | undefined]>
 }
@@ -96,6 +98,10 @@ export type GuiDialogService = {
   AnyOpen?(): boolean
 }
 
+export type GuiCommandContribution = {
+  Withdraw?(): void
+}
+
 export type GuiCommandSpec = {
   id: string
   title: string
@@ -111,7 +117,7 @@ export type GuiCommandSpec = {
 
 export type GuiContext = {
   readonly options: Readonly<Record<string, unknown>>
-  AddCommand(spec: GuiCommandSpec): unknown
+  AddCommand(spec: GuiCommandSpec): GuiCommandContribution | unknown
   GetService(name: "Sessions"): GuiSessionsService
   GetService(name: "Server"): GuiServerService
   GetService(name: "Composer"): GuiComposerService

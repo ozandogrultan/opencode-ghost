@@ -27,6 +27,7 @@ export default Plugin.define({
         if (!isGhostResolvePathsInput(input)) throw new Error("Invalid Ghost resolvePaths input")
         return parseDisabledPaths(input.paths)
       },
+      options: async () => ({ options: { ...ctx.options } }),
     })
   },
 })

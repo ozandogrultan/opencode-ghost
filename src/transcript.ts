@@ -144,8 +144,9 @@ export function createTurnTracker(limit = 1024) {
       if (turns.size > limit) turns.delete(turns.keys().next().value!)
       return true
     },
-    clear() {
-      turns.clear()
+    clear(sessionID?: string) {
+      if (sessionID === undefined) turns.clear()
+      else turns.delete(sessionID)
     },
   }
 }

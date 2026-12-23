@@ -103,12 +103,18 @@ export function createDisplayTracker(
 ) {
   let counted: unknown
   let lastDisplay: string | undefined
+  let lastID: unknown
   return {
     track(current: DisplayTrackEntry | undefined) {
       if (!current) {
         counted = undefined
         lastDisplay = undefined
+        lastID = undefined
         return
+      }
+      if (current.id !== lastID) {
+        lastID = current.id
+        lastDisplay = undefined
       }
       if (current.status === "shown" && counted !== current.id) {
         counted = current.id

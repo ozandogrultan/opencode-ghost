@@ -70,6 +70,7 @@ type HarnessConfig = {
   resolvePaths?: string[]
   resolvePathsGate?: ReturnType<typeof deferred<void>>
   store?: GuiStoreService
+  serverOptions?: Record<string, unknown>
 }
 
 function createStoreService() {
@@ -131,9 +132,18 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   const requests = { message: 0, model: 0, agent: 0 }
   let rpcGate: ReturnType<typeof deferred<void>> | undefined
   let rpcText = "run the tests"
+  let serverOptions: Record<string, unknown> = {
+    model: "stub/small",
+    idleDelayMs: 5,
+    acceptKeys: ["tab", "right"],
+    maxChars: 200,
+    ...options,
+  }
 
+  const knownSessions = new Map<string, GuiSession>([["local\nsession-1", routed]])
   const sessions: GuiSessionsService = {
     Routed: () => routed,
+    Get: (sessionId, server) => knownSessions.get(`${server ?? routed.serverId}\n${sessionId}`) ?? null,
     Changed: changed.signal,
     RoutedChanged: routedChanged.signal,
   }
@@ -186,6 +196,14 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
           ?? ((input as { paths?: unknown }).paths as unknown[]).filter((value): value is string => typeof value === "string")
         return { ok: true, status: 200, text: "", json: { output: { paths, invalid: [] } } as T } satisfies GuiServerResponse<T>
       }
+      if (_method === "options") {
+        return {
+          ok: true,
+          status: 200,
+          text: "",
+          json: { output: { options: config.serverOptions ?? serverOptions } } as T,
+        } satisfies GuiServerResponse<T>
+      }
       rpcCalls.push(input as (typeof rpcCalls)[number])
       if (rpcGate) await rpcGate.promise
       const json = { output: { text: rpcText } } as T
@@ -208,11 +226,18 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   }
   const store = config.store ? undefined : createStoreService()
   const storeService = config.store ?? store!.service
+  const initialOptions = { model: "stub/small", idleDelayMs: 5, acceptKeys: ["tab", "right"], maxChars: 200, ...options }
+  serverOptions = { ...initialOptions }
   const ctx = {
-    options: { model: "stub/small", idleDelayMs: 5, acceptKeys: ["tab", "right"], maxChars: 200, ...options },
+    options: initialOptions,
     AddCommand: (spec: GuiCommandSpec) => {
       commands.push(spec)
-      return {}
+      return {
+        Withdraw: () => {
+          const index = commands.indexOf(spec)
+          if (index >= 0) commands.splice(index, 1)
+        },
+      }
     },
     GetService: (name: string) =>
       name === "Sessions" ? sessions
@@ -277,11 +302,23 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     },
     updateSession(patch: Partial<GuiSession>) {
       routed = { ...routed, ...patch }
+      knownSessions.set(`${routed.serverId}\n${routed.id}`, routed)
       changed.fire(routed)
+    },
+    addSession(session: GuiSession) {
+      knownSessions.set(`${session.serverId}\n${session.id}`, session)
+    },
+    changeSession(session: GuiSession) {
+      knownSessions.set(`${session.serverId}\n${session.id}`, session)
+      changed.fire(session)
     },
     route(session: GuiSession | null) {
       routed = session as GuiSession
+      if (session) knownSessions.set(`${session.serverId}\n${session.id}`, session)
       routedChanged.fire(session ?? undefined)
+    },
+    setServerOptions(next: Record<string, unknown>) {
+      serverOptions = next
     },
     get session() {
       return routed
@@ -608,6 +645,134 @@ test("Desktop follows shared session event policy", async () => {
     fire("session.deleted", { sessionID: "session-1" })
     expect(h.ghost).toBeUndefined()
     expect(h.rpcCalls).toHaveLength(2)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop keeps suggestions per session and generates for background completions", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const first = h.session
+  const second: GuiSession = {
+    id: "session-2",
+    serverId: "local",
+    directory: "/project-two",
+    busy: false,
+    version: 1,
+    messagesVersion: 1,
+    status: "idle",
+    providerId: "stub",
+    modelId: "small",
+  }
+  h.addSession(second)
+  try {
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBe("run the tests")
+
+    h.route(second)
+    expect(h.ghost).toBeUndefined()
+    h.route(first)
+    expect(h.ghost).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(1)
+
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-2" },
+    })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.ghost).toBe("run the tests")
+
+    h.route(second)
+    expect(h.ghost).toBe("run the tests")
+    h.route(first)
+    expect(h.ghost).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(2)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop clears and blocks suggestions while a session is reverted", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  try {
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(20)
+    expect(h.ghost).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(1)
+
+    h.serverEvents.fire({
+      type: "session.revert.staged",
+      serverId: "local",
+      data: { sessionID: "session-1", revert: { messageID: "a-0" } },
+    })
+    expect(h.ghost).toBeUndefined()
+    h.text = "restored previous message"
+    h.text = ""
+    expect(h.ghost).toBeUndefined()
+
+    h.setMessages(turnMessages("revert-2"))
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+
+    h.changeSession({ ...h.session, status: "idle" })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+
+    h.serverEvents.fire({
+      type: "session.revert.cleared",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop reloads plugin options after config.updated", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  try {
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(20)
+    expect(h.rpcCalls[0]?.model).toEqual({ providerID: "stub", id: "small" })
+    expect(h.ghost).toBe("run the tests")
+
+    h.setServerOptions({
+      model: "other/model",
+      idleDelayMs: 0,
+      acceptKeys: ["tab", "right", "ctrl+enter"],
+      maxChars: 200,
+    })
+    h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
+    await tick(150)
+    expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "other", id: "model" })
+    expect(h.commands.filter((command) => command.bind).map((command) => command.bind).sort()).toEqual(["ctrl+enter", "right", "tab"])
+    expect(h.ghost).toBe("run the tests")
   } finally {
     h.controller.dispose()
   }

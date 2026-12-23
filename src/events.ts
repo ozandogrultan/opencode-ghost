@@ -20,6 +20,8 @@ export type SessionEventAction =
   | { type: "cancel" }
   | { type: "schedule" }
   | { type: "deleted" }
+  | { type: "revert" }
+  | { type: "revert-cleared" }
   | { type: "ignore" }
 
 export function eventSessionID(data: unknown): string | undefined {
@@ -42,9 +44,12 @@ export function sessionEventAction(type: string, data: unknown): SessionEventAct
   switch (type) {
     case "session.execution.started":
     case "session.compaction.started":
+      return { type: "cancel" }
     case "session.revert.staged":
     case "session.revert.committed":
-      return { type: "cancel" }
+      return { type: "revert" }
+    case "session.revert.cleared":
+      return { type: "revert-cleared" }
     case "session.deleted":
       return { type: "deleted" }
     case "session.execution.succeeded":
@@ -52,7 +57,6 @@ export function sessionEventAction(type: string, data: unknown): SessionEventAct
     case "session.execution.interrupted":
     case "session.compaction.ended":
     case "session.compaction.failed":
-    case "session.revert.cleared":
     case "session.idle":
       return { type: "schedule" }
     case "session.status": {

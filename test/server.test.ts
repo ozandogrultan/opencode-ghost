@@ -74,3 +74,22 @@ test("Ghost server RPC resolvePaths canonicalizes paths and rejects malformed in
     registered!.resolvePaths({ paths: "bad" }, { signal: new AbortController().signal }),
   ).rejects.toThrow("Invalid Ghost resolvePaths input")
 })
+
+test("Ghost server RPC options returns a snapshot of plugin options", async () => {
+  let registered: Record<string, (input: unknown, context: { signal: AbortSignal }) => Promise<unknown>> | undefined
+  const ctx = {
+    options: { model: "stub/small", acceptKeys: ["tab"], idleDelayMs: 0 },
+    rpc: {
+      async register(_definition: unknown, handlers: typeof registered) {
+        registered = handlers
+        return { dispose: async () => {}, events: { emit: async () => {} } }
+      },
+    },
+    experimental: { generate: { async text() { return { text: "unused" } } } },
+  }
+  await plugin.setup(ctx as never)
+  expect(registered?.options).toBeDefined()
+  expect(await registered!.options({}, { signal: new AbortController().signal })).toEqual({
+    options: { model: "stub/small", acceptKeys: ["tab"], idleDelayMs: 0 },
+  })
+})

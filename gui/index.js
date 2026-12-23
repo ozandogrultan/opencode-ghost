@@ -305,12 +305,18 @@ function formatDiagnostics(entries) {
 function createDisplayTracker(log, usage, onDebug) {
   let counted;
   let lastDisplay;
+  let lastID;
   return {
     track(current) {
       if (!current) {
         counted = undefined;
         lastDisplay = undefined;
+        lastID = undefined;
         return;
+      }
+      if (current.id !== lastID) {
+        lastID = current.id;
+        lastDisplay = undefined;
       }
       if (current.status === "shown" && counted !== current.id) {
         counted = current.id;
@@ -572,6 +578,15 @@ function suggestionModel(runtime, configured) {
   if (!model)
     throw new Error("Invalid suggestion model; set /suggest model provider/model");
   return model;
+}
+function stableStringify(value) {
+  if (Array.isArray(value))
+    return `[${value.map(stableStringify).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
 }
 
 // src/commands.ts
@@ -998,9 +1013,12 @@ function sessionEventAction(type, data) {
   switch (type) {
     case "session.execution.started":
     case "session.compaction.started":
+      return { type: "cancel" };
     case "session.revert.staged":
     case "session.revert.committed":
-      return { type: "cancel" };
+      return { type: "revert" };
+    case "session.revert.cleared":
+      return { type: "revert-cleared" };
     case "session.deleted":
       return { type: "deleted" };
     case "session.execution.succeeded":
@@ -1008,7 +1026,6 @@ function sessionEventAction(type, data) {
     case "session.execution.interrupted":
     case "session.compaction.ended":
     case "session.compaction.failed":
-    case "session.revert.cleared":
     case "session.idle":
       return { type: "schedule" };
     case "session.status": {
@@ -1290,8 +1307,11 @@ function createTurnTracker(limit = 1024) {
         turns.delete(turns.keys().next().value);
       return true;
     },
-    clear() {
-      turns.clear();
+    clear(sessionID) {
+      if (sessionID === undefined)
+        turns.clear();
+      else
+        turns.delete(sessionID);
     }
   };
 }
@@ -1516,23 +1536,31 @@ function getService(ctx, name) {
     return;
   }
 }
+function rawDisabledPaths(options) {
+  const value = options.disabledPaths;
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
 function createGuiController(ctx) {
   const sessions = ctx.GetService("Sessions");
   const server = ctx.GetService("Server");
   const composer = ctx.GetService("Composer");
   const toast = ctx.GetService("Toast");
   const dialog = getService(ctx, "Dialog");
-  const opts = resolveOptions(ctx.options, parseDisabledPaths);
+  let rawOptions = ctx.options;
+  const opts = resolveOptions(rawOptions, parseDisabledPaths);
   const notify = (description, variant = "default") => toast.Show({ title: "Ghost", description, variant, duration: 8000 });
-  const removed = removedOptionKeys(ctx.options);
-  if (removed.length > 0)
-    notify(`Unsupported options ignored: ${removed.join(", ")}`);
-  const invalidFallbacks = invalidFallbackModels(ctx.options);
-  if (invalidFallbacks.length > 0)
-    notify(`Invalid fallbackModels ignored: ${invalidFallbacks.join(", ")}`);
-  const invalidPaths = invalidDisabledPaths(ctx.options, parseDisabledPaths);
-  if (invalidPaths.length > 0)
-    notify(`Invalid disabledPaths ignored: ${invalidPaths.join(", ")}`);
+  const notifyOptionWarnings = (raw) => {
+    const removed = removedOptionKeys(raw);
+    if (removed.length > 0)
+      notify(`Unsupported options ignored: ${removed.join(", ")}`);
+    const invalidFallbacks = invalidFallbackModels(raw);
+    if (invalidFallbacks.length > 0)
+      notify(`Invalid fallbackModels ignored: ${invalidFallbacks.join(", ")}`);
+    const invalidPaths = invalidDisabledPaths(raw, parseDisabledPaths);
+    if (invalidPaths.length > 0)
+      notify(`Invalid disabledPaths ignored: ${invalidPaths.join(", ")}`);
+  };
+  notifyOptionWarnings(rawOptions);
   const storeService = getService(ctx, "Store");
   const storeValue = storeService && typeof storeService.Value === "function" ? storeService.Value("state", initialGhostState(opts)) : undefined;
   const stateStorage = storeValue ? {
@@ -1549,24 +1577,54 @@ function createGuiController(ctx) {
   const displayLog = createDiagnostics();
   const usage = createUsage();
   const turns = createTurnTracker();
+  const suggestions = new Map;
+  const reverted = new Set;
+  const predictions = new Map;
+  let acceptedSuggestions = new WeakSet;
   let disposed = false;
   let warned = false;
   let syncWarned = false;
-  let timer;
-  let controller;
-  let runId = 0;
-  let suggestion;
-  let acceptedSuggestion;
   let lastGhost;
   let disabledPaths = opts.disabledPaths;
+  let latestRawDisabledPaths = rawDisabledPaths(rawOptions);
+  let pathResolution = Promise.resolve();
+  let optionsReloadTimers = [];
   const currentSession = () => sessions.Routed();
   const currentKey = () => {
     const session = currentSession();
     return session ? sessionKey(session) : undefined;
   };
-  const isCurrent = (session) => currentKey() === sessionKey(session);
+  const isCurrentKey = (key) => currentKey() === key;
+  const findSession = (sessionID, serverID) => {
+    const known = sessions.Get?.(sessionID, serverID);
+    if (known)
+      return known;
+    const routed = currentSession();
+    return routed && routed.id === sessionID && (!serverID || routed.serverId === serverID) ? routed : null;
+  };
+  const latestSession = (session) => findSession(session.id, session.serverId) ?? session;
+  const isReverted = (session) => {
+    const key = sessionKey(session);
+    const state = session.revert;
+    if (state === null) {
+      reverted.delete(key);
+      return false;
+    }
+    if (state !== undefined) {
+      reverted.add(key);
+      return true;
+    }
+    return reverted.has(key);
+  };
   const isDisabledSession = (session) => disabledPaths.length > 0 && isDisabledDirectory(session.directory, disabledPaths);
-  const canGenerate = (session) => !disposed && stateStorage.get().enabled && !isDisabledSession(session) && isCurrent(session) && statusOf(session) === "idle";
+  const canGenerate = (session) => {
+    const live = latestSession(session);
+    return !disposed && stateStorage.get().enabled && !isDisabledSession(live) && !isReverted(live) && statusOf(live) === "idle";
+  };
+  const canSchedule = (session) => {
+    const live = latestSession(session);
+    return !disposed && stateStorage.get().enabled && !isReverted(live) && statusOf(live) === "idle";
+  };
   const note = (entry) => {
     const recorded = diagnostics.record(entry);
     if (stateStorage.get().debug && recorded.outcome !== "aborted")
@@ -1578,13 +1636,14 @@ function createGuiController(ctx) {
       notify(formatDiagnostic(entry));
   });
   const pickerOpen = () => composer.Picker?.() != null;
-  const displayStatusFor = (current) => {
-    const session = currentSession();
+  const displayStatusFor = (current, session = currentSession()) => {
     if (!session || current.sessionKey !== sessionKey(session))
       return "session changed";
     const status = statusOf(session);
     if (status !== "idle")
       return `session ${status}`;
+    if (isReverted(session))
+      return "session reverted";
     if (!composer.Active())
       return "no active composer";
     if (composer.Composing())
@@ -1595,14 +1654,18 @@ function createGuiController(ctx) {
       return "composer not empty";
     return "shown";
   };
+  const currentSuggestion = () => {
+    const session = currentSession();
+    return session ? suggestions.get(sessionKey(session)) : undefined;
+  };
   const syncGhost = () => {
     if (disposed)
       return;
     const session = currentSession();
-    const current = suggestion;
-    const ready = !!session && !!current && current.sessionKey === sessionKey(session) && statusOf(session) === "idle" && composer.Active() && !composer.Composing() && !pickerOpen() && composer.Text() === "";
+    const current = session ? suggestions.get(sessionKey(session)) : undefined;
+    const ready = !!session && !!current && current.sessionKey === sessionKey(session) && statusOf(session) === "idle" && !isReverted(session) && composer.Active() && !composer.Composing() && !pickerOpen() && composer.Text() === "";
     const desired = ready ? current.text : undefined;
-    let status = current ? displayStatusFor(current) : undefined;
+    let status = current ? displayStatusFor(current, session) : undefined;
     if (desired !== lastGhost) {
       lastGhost = desired;
       try {
@@ -1623,14 +1686,40 @@ function createGuiController(ctx) {
       status: status ?? "hidden"
     } : undefined);
   };
-  const cancelPrediction = (clearSuggestion = true) => {
-    clearTimeout(timer);
-    timer = undefined;
-    controller?.abort();
-    controller = undefined;
-    runId++;
+  const predictionFor = (key) => {
+    let prediction = predictions.get(key);
+    if (!prediction) {
+      prediction = { runId: 0 };
+      predictions.set(key, prediction);
+    }
+    return prediction;
+  };
+  const interruptPrediction = (key) => {
+    const prediction = predictions.get(key);
+    if (!prediction)
+      return;
+    if (prediction.timer !== undefined) {
+      clearTimeout(prediction.timer);
+      prediction.timer = undefined;
+    }
+    prediction.controller?.abort();
+    prediction.controller = undefined;
+    prediction.runId++;
+  };
+  const cancelPredictionForKey = (key, clearSuggestion = true) => {
+    interruptPrediction(key);
     if (clearSuggestion)
-      suggestion = undefined;
+      suggestions.delete(key);
+    if (isCurrentKey(key))
+      syncGhost();
+  };
+  const cancelAllPredictions = (clearSuggestions = true) => {
+    for (const key of [...predictions.keys()])
+      interruptPrediction(key);
+    if (clearSuggestions) {
+      suggestions.clear();
+      acceptedSuggestions = new WeakSet;
+    }
     syncGhost();
   };
   const warnGeneration = (error) => {
@@ -1729,13 +1818,14 @@ function createGuiController(ctx) {
       generate: { text: (input, options) => rpcGenerate(session, input, options) }
     };
   };
-  const rawDisabledPaths = Array.isArray(ctx.options.disabledPaths) ? ctx.options.disabledPaths.filter((value) => typeof value === "string") : [];
-  let pathResolution = Promise.resolve();
   const resolveDisabledPaths = async () => {
-    if (rawDisabledPaths.length === 0)
+    disabledPaths = opts.disabledPaths;
+    if (latestRawDisabledPaths.length === 0) {
+      syncGhost();
       return;
+    }
     try {
-      const response = await server.RpcAsync("ghost", "resolvePaths", { paths: rawDisabledPaths }, { timeout: RPC_TIMEOUT_SECONDS });
+      const response = await server.RpcAsync("ghost", "resolvePaths", { paths: latestRawDisabledPaths }, { timeout: RPC_TIMEOUT_SECONDS });
       const body = response.ok ? response.json : undefined;
       const output = body?.output ?? body?.data ?? body;
       if (output && Array.isArray(output.paths)) {
@@ -1744,62 +1834,75 @@ function createGuiController(ctx) {
       }
     } catch {}
   };
-  const generate = async (session, signal, run) => {
+  const generate = async (session, signal, run, prediction) => {
     await pathResolution;
-    if (signal.aborted || run !== runId || !canGenerate(session))
+    const live = latestSession(session);
+    if (signal.aborted || run !== prediction.runId || !canGenerate(live))
       return;
+    const key = sessionKey(live);
     const result = await runSuggestion({
-      sessionID: session.id,
-      location: locationFor(session),
-      session: sessionPromptInfo(session),
+      sessionID: live.id,
+      location: locationFor(live),
+      session: sessionPromptInfo(live),
       opts,
       modelOverride: stateStorage.get().model,
-      client: clientFor(session),
+      client: clientFor(live),
       catalog,
       fallbacks,
       missingModels,
       signal,
-      allowed: () => !disposed && run === runId && canGenerate(session),
-      loadMessages: () => fetchMessages(session),
-      claimTurn: (messages) => turns.claim(sessionKey(session), messages),
+      allowed: () => !disposed && run === prediction.runId && canGenerate(latestSession(live)),
+      loadMessages: () => fetchMessages(live),
+      claimTurn: (messages) => turns.claim(key, messages),
       onNewTurn: () => {
-        if (suggestion) {
-          suggestion = undefined;
+        if (suggestions.delete(key) && isCurrentKey(key))
           syncGhost();
-        }
       },
+      onIneligible: () => cancelPredictionForKey(key),
       record: note,
       warnGeneration,
       warnSync
     });
-    if (signal.aborted || run !== runId)
+    if (signal.aborted || run !== prediction.runId)
       return;
     if (result.suggestion) {
-      suggestion = { sessionKey: sessionKey(session), ...result.suggestion };
-      syncGhost();
+      suggestions.set(key, { sessionKey: key, ...result.suggestion });
+      if (isCurrentKey(key))
+        syncGhost();
     }
   };
   const predict = async (session) => {
-    if (disposed || !stateStorage.get().enabled || !isCurrent(session) || statusOf(session) !== "idle")
+    const live = latestSession(session);
+    if (!canSchedule(live))
       return;
-    cancelPrediction(false);
-    const run = ++runId;
+    const key = sessionKey(live);
+    const prediction = predictionFor(key);
+    if (prediction.timer !== undefined) {
+      clearTimeout(prediction.timer);
+      prediction.timer = undefined;
+    }
+    prediction.controller?.abort();
+    const run = ++prediction.runId;
     const current = new AbortController;
-    controller = current;
+    prediction.controller = current;
     try {
-      await generate(session, current.signal, run);
+      await generate(live, current.signal, run, prediction);
     } finally {
-      if (controller === current)
-        controller = undefined;
+      if (prediction.controller === current)
+        prediction.controller = undefined;
     }
   };
   const schedulePrediction = (session) => {
-    if (disposed || !stateStorage.get().enabled || !isCurrent(session) || statusOf(session) !== "idle")
+    if (!canSchedule(session))
       return;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = undefined;
-      predict(session);
+    const live = latestSession(session);
+    const key = sessionKey(live);
+    const prediction = predictionFor(key);
+    if (prediction.timer !== undefined)
+      clearTimeout(prediction.timer);
+    prediction.timer = setTimeout(() => {
+      prediction.timer = undefined;
+      predict(live);
     }, opts.idleDelayMs);
   };
   const canAccept = (session = currentSession()) => {
@@ -1807,12 +1910,10 @@ function createGuiController(ctx) {
       return false;
     if (dialog?.AnyOpen?.())
       return false;
-    const current = suggestion;
-    if (!current || current.sessionKey !== sessionKey(session))
+    if (statusOf(session) !== "idle" || isReverted(session) || !composer.Active() || composer.Composing() || pickerOpen() || composer.Text() !== "")
       return false;
-    if (statusOf(session) !== "idle" || !composer.Active() || composer.Composing() || pickerOpen() || composer.Text() !== "")
-      return false;
-    return true;
+    const current = suggestions.get(sessionKey(session));
+    return !!current && current.sessionKey === sessionKey(session);
   };
   const accept = (requireFocus) => {
     const session = currentSession();
@@ -1820,12 +1921,12 @@ function createGuiController(ctx) {
       return false;
     if (requireFocus && !composer.Focused())
       return false;
-    const current = suggestion;
+    const current = currentSuggestion();
     if (!current)
       return false;
     try {
-      if (acceptedSuggestion !== current) {
-        acceptedSuggestion = current;
+      if (!acceptedSuggestions.has(current)) {
+        acceptedSuggestions.add(current);
         usage.count(current.model, "accepted");
       }
       composer.InsertText(current.text);
@@ -1845,7 +1946,7 @@ function createGuiController(ctx) {
       return ["Open a session before running /suggest doctor."];
     if (isDisabledSession(session))
       return ["Suggestions are disabled for this directory."];
-    const allowed = () => !disposed && isCurrent(session) && !isDisabledSession(session);
+    const allowed = () => !disposed && isCurrentKey(sessionKey(session)) && !isDisabledSession(session);
     return checkModelAvailability({
       opts,
       modelOverride: stateStorage.get().model,
@@ -1875,11 +1976,11 @@ function createGuiController(ctx) {
     },
     live: () => {
       const session = currentSession();
-      const current = suggestion;
+      const current = currentSuggestion();
       return [
         `route ${session ? "session" : "home"}`,
         `suggestion ${current ? `retained (${graphemeLength(current.text)} chars)` : "none"}`,
-        `display ${current ? displayStatusFor(current) : "n/a"}`,
+        `display ${current ? displayStatusFor(current, session) : "n/a"}`,
         `focused ${composer.Active() ? composer.Focused() ? "yes" : "no" : "n/a"}`,
         `mode ${composer.Active() ? "composer" : "no composer"}`
       ].join(`
@@ -1892,29 +1993,41 @@ function createGuiController(ctx) {
       else
         notify(`${title}: ${message}`);
     },
-    clearSuggestion: () => cancelPrediction(),
+    clearSuggestion: () => cancelAllPredictions(true),
     onEnabled: () => {
       const session = currentSession();
-      if (session)
-        predict(session);
+      if (!session)
+        return;
+      turns.clear(sessionKey(session));
+      predict(session);
     },
     resetWarning,
     doctor: checkModels
   });
-  opts.acceptKeys.forEach((key, index) => {
-    const id = index === 0 ? "accept" : `accept-${key}`;
-    ctx.AddCommand({
-      id,
-      title: "Accept Ghost suggestion",
-      description: "Fill the empty composer with the predicted next message",
-      section: "prompt",
-      bind: key,
-      editable: true,
-      ...index > 0 ? { hidden: true } : {},
-      enabled: () => canAccept(sessions.Routed()),
-      run: () => accept(true) ? undefined : false
+  const acceptContributions = [];
+  const registerAcceptCommands = () => {
+    for (const contribution of acceptContributions)
+      contribution.Withdraw?.();
+    acceptContributions.length = 0;
+    opts.acceptKeys.forEach((key, index) => {
+      const id = index === 0 ? "accept" : `accept-${key}`;
+      const result = ctx.AddCommand({
+        id,
+        title: "Accept Ghost suggestion",
+        description: "Fill the empty composer with the predicted next message",
+        section: "prompt",
+        bind: key,
+        editable: true,
+        ...index > 0 ? { hidden: true } : {},
+        enabled: () => canAccept(sessions.Routed()),
+        run: () => accept(true) ? undefined : false
+      });
+      if (result && typeof result === "object" && "Withdraw" in result && typeof result.Withdraw === "function") {
+        acceptContributions.push(result);
+      }
     });
-  });
+  };
+  registerAcceptCommands();
   ctx.AddCommand({
     id: "suggest",
     title: "Prompt suggestions",
@@ -1923,49 +2036,124 @@ function createGuiController(ctx) {
     slash: { name: "suggest", arguments: true },
     run: (input) => commands.run(input)
   });
+  const fetchReloadedOptions = async () => {
+    try {
+      const response = await server.RpcAsync("ghost", "options", {}, { timeout: RPC_TIMEOUT_SECONDS });
+      if (!response.ok)
+        return;
+      const body = response.json;
+      const output = body?.output ?? body?.data ?? body;
+      const raw = output && typeof output === "object" ? output.options : undefined;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return;
+      if (stableStringify(raw) === stableStringify(rawOptions))
+        return;
+      applyOptions(raw);
+    } catch {}
+  };
+  const scheduleOptionsReload = () => {
+    for (const timer of optionsReloadTimers)
+      clearTimeout(timer);
+    optionsReloadTimers = [
+      setTimeout(() => void fetchReloadedOptions(), 100),
+      setTimeout(() => void fetchReloadedOptions(), 700)
+    ];
+  };
+  const applyOptions = (raw) => {
+    const next = resolveOptions(raw, parseDisabledPaths);
+    const acceptChanged = opts.acceptKeys.join("\x00") !== next.acceptKeys.join("\x00");
+    Object.assign(opts, next);
+    rawOptions = raw;
+    latestRawDisabledPaths = rawDisabledPaths(rawOptions);
+    notifyOptionWarnings(raw);
+    catalog.clear();
+    missingModels.clear();
+    fallbacks.clear();
+    turns.clear();
+    cancelAllPredictions(true);
+    if (acceptChanged)
+      registerAcceptCommands();
+    pathResolution = resolveDisabledPaths();
+    const session = currentSession();
+    if (session)
+      schedulePrediction(session);
+  };
   const onExecutionStarted = (session) => {
-    if (isCurrent(session))
-      cancelPrediction();
+    cancelPredictionForKey(sessionKey(session));
   };
   sessions.RoutedChanged.Connect(() => {
     commands.abortDoctor();
-    cancelPrediction();
+    lastGhost = undefined;
+    try {
+      composer.ClearGhostText();
+    } catch {}
     syncGhost();
   });
   sessions.Changed.Connect((session) => {
-    const routed = sessions.Routed();
-    if (!routed || routed.id !== session.id || routed.serverId !== session.serverId)
-      return;
-    if (statusOf(routed) !== "idle") {
-      cancelPrediction();
+    const key = sessionKey(session);
+    if (statusOf(session) !== "idle") {
+      cancelPredictionForKey(key);
       return;
     }
-    schedulePrediction(routed);
-    syncGhost();
+    schedulePrediction(session);
+    if (isCurrentKey(key))
+      syncGhost();
   });
   composer.TextChanged.Connect(() => syncGhost());
   composer.FocusChanged.Connect(() => syncGhost());
   composer.PickerChanged?.Connect(() => syncGhost());
   server.OnEvent("session.", { server: "*" }).Connect((event) => {
-    const session = sessions.Routed();
-    if (!session || event.serverId !== session.serverId)
-      return;
-    if (eventSessionID(event.data) !== session.id)
+    const sessionID = eventSessionID(event.data);
+    if (!sessionID)
       return;
     const action = sessionEventAction(event.type, event.data);
+    if (action.type === "ignore")
+      return;
+    const eventKey = event.serverId ? `${event.serverId}
+${sessionID}` : undefined;
+    if (action.type === "deleted") {
+      if (eventKey) {
+        reverted.delete(eventKey);
+        turns.clear(eventKey);
+        cancelPredictionForKey(eventKey);
+        suggestions.delete(eventKey);
+      } else {
+        const session = findSession(sessionID, event.serverId);
+        if (session) {
+          const key = sessionKey(session);
+          reverted.delete(key);
+          turns.clear(key);
+          cancelPredictionForKey(key);
+          suggestions.delete(key);
+        }
+      }
+      return;
+    }
+    const session = findSession(sessionID, event.serverId);
+    if (!session)
+      return;
+    const key = sessionKey(session);
     if (action.type === "cancel")
       onExecutionStarted(session);
-    else if (action.type === "deleted") {
-      turns.clear();
-      cancelPrediction();
+    else if (action.type === "revert") {
+      reverted.add(key);
+      turns.clear(key);
+      cancelPredictionForKey(key);
+    } else if (action.type === "revert-cleared") {
+      reverted.delete(key);
+      schedulePrediction(session);
     } else if (action.type === "schedule")
       schedulePrediction(session);
+  });
+  server.OnEvent("config.", { server: "*" }).Connect((event) => {
+    if (event.type === "config.updated")
+      scheduleOptionsReload();
   });
   pathResolution = resolveDisabledPaths();
   if (storeValue?.Changed) {
     storeValue.Changed.Connect(() => {
       if (!stateStorage.get().enabled)
-        cancelPrediction();
+        cancelAllPredictions(true);
       else
         syncGhost();
     });
@@ -1974,10 +2162,16 @@ function createGuiController(ctx) {
     if (disposed)
       return;
     disposed = true;
+    for (const timer of optionsReloadTimers)
+      clearTimeout(timer);
+    optionsReloadTimers = [];
     commands.abortDoctor();
     turns.clear();
-    cancelPrediction(false);
-    suggestion = undefined;
+    for (const key of [...predictions.keys()])
+      interruptPrediction(key);
+    predictions.clear();
+    suggestions.clear();
+    reverted.clear();
     if (lastGhost !== undefined) {
       lastGhost = undefined;
       try {

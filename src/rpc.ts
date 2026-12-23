@@ -7,6 +7,7 @@ export type GhostGenerateInput = {
 
 export type GhostResolvePathsInput = { paths: string[] }
 export type GhostResolvePathsOutput = { paths: string[]; invalid: string[] }
+export type GhostOptionsOutput = { options: Record<string, unknown> }
 
 export const GhostGenerateInputSchema = {
   type: "object",
@@ -53,6 +54,21 @@ export const GhostRpc = Rpc.define({
           invalid: { type: "array", items: { type: "string" } },
         },
         required: ["paths", "invalid"],
+        additionalProperties: false,
+      },
+    },
+    options: {
+      input: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          options: { type: "object", additionalProperties: true },
+        },
+        required: ["options"],
         additionalProperties: false,
       },
     },

@@ -2,21 +2,19 @@ import { expect, test } from "bun:test"
 import { GHOST_SESSION_EVENTS, eventSessionID, sessionEventAction } from "../src/events"
 
 test("shared session event policy maps cancel, schedule and delete events", () => {
-  for (const type of [
-    "session.execution.started",
-    "session.compaction.started",
-    "session.revert.staged",
-    "session.revert.committed",
-  ]) {
+  for (const type of ["session.execution.started", "session.compaction.started"]) {
     expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "cancel" })
   }
+  for (const type of ["session.revert.staged", "session.revert.committed"]) {
+    expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "revert" })
+  }
+  expect(sessionEventAction("session.revert.cleared", { sessionID: "s1" })).toEqual({ type: "revert-cleared" })
   for (const type of [
     "session.execution.succeeded",
     "session.execution.failed",
     "session.execution.interrupted",
     "session.compaction.ended",
     "session.compaction.failed",
-    "session.revert.cleared",
     "session.idle",
   ]) {
     expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "schedule" })
