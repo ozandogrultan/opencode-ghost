@@ -1,5 +1,5 @@
 import type { LocationRef, ModelInfo } from "@opencode/client"
-import { createSuggestCommands } from "../commands"
+import { createSuggestCommands } from "../src/commands"
 import {
   createDiagnostics,
   createDisplayTracker,
@@ -7,36 +7,24 @@ import {
   errorDetail,
   formatDiagnostic,
   type DiagnosticEntry,
-} from "../diagnostics"
-import { checkModelAvailability } from "../doctor"
-import { SuggestionModelError } from "../errors"
-import { eventSessionID, sessionEventAction } from "../events"
-import { createFallbacks } from "../fallback"
-import { runSuggestion } from "../generation"
+} from "../src/diagnostics"
+import { checkModelAvailability } from "../src/doctor"
+import { SuggestionModelError } from "../src/errors"
+import { eventSessionID, sessionEventAction } from "../src/events"
+import { createFallbacks } from "../src/fallback"
+import { runSuggestion } from "../src/generation"
 import {
   invalidDisabledPaths,
   invalidFallbackModels,
   removedOptionKeys,
   resolveOptions,
   stableStringify,
-} from "../options"
-import { isDisabledDirectory, parseDisabledPaths } from "../paths-browser"
-import { createMemoryGhostState, initialGhostState, type GhostRuntimeState, type GhostStateStorage } from "../state"
-import { createMissingModels } from "../stateless"
-import { createCatalog, graphemeLength } from "../text"
-import { createTurnTracker, type TranscriptMessage } from "../transcript"
-import type {
-  GuiCommandContribution,
-  GuiComposerService,
-  GuiContext,
-  GuiDialogService,
-  GuiServerResponse,
-  GuiServerService,
-  GuiSession,
-  GuiSessionsService,
-  GuiStoreService,
-  GuiToastService,
-} from "./types"
+} from "../src/options"
+import { isDisabledDirectory, parseDisabledPaths } from "../src/paths-browser"
+import { createMemoryGhostState, initialGhostState, type GhostRuntimeState, type GhostStateStorage } from "../src/state"
+import { createMissingModels } from "../src/stateless"
+import { createCatalog, graphemeLength } from "../src/text"
+import { createTurnTracker, type TranscriptMessage } from "../src/transcript"
 
 const REQUEST_TIMEOUT_SECONDS = 20
 const RPC_TIMEOUT_SECONDS = 30
@@ -46,33 +34,33 @@ type GuiMessage = TranscriptMessage & { id?: string }
 type GuiLocation = LocationRef & { serverId?: string }
 type Prediction = { timer?: ReturnType<typeof setTimeout>; controller?: AbortController; runId: number }
 
-function sessionKey(session: GuiSession): string {
+function sessionKey(session: Session): string {
   return `${session.serverId}\n${session.id}`
 }
 
-function statusOf(session: GuiSession): string {
+function statusOf(session: Session): string {
   return session.status ?? (session.busy ? "busy" : "idle")
 }
 
-function payload<T>(response: GuiServerResponse<T>): T | undefined {
+function payload<T>(response: ServerResponse<T>): T | undefined {
   if (!response.ok) return undefined
   const body: unknown = response.json
   if (body !== null && typeof body === "object" && "data" in body) return (body as { data: T }).data
   return body as T | undefined
 }
 
-function locationFor(session: GuiSession): GuiLocation {
+function locationFor(session: Session): GuiLocation {
   return { directory: session.directory, serverId: session.serverId } as GuiLocation
 }
 
-function sessionPromptInfo(session: GuiSession) {
+function sessionPromptInfo(session: Session) {
   return {
     ...(session.providerId ? { model: { providerID: session.providerId } } : {}),
     ...(session.agent ? { agent: session.agent } : {}),
   }
 }
 
-function getService<T>(ctx: GuiContext, name: string): T | undefined {
+function getService<T>(ctx: WindowContext, name: string): T | undefined {
   try {
     const service = (ctx.GetService as (name: string) => unknown)(name)
     return service && typeof service === "object" ? (service as T) : undefined
@@ -86,12 +74,12 @@ function rawDisabledPaths(options: Readonly<Record<string, unknown>>): string[] 
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 }
 
-export function createGuiController(ctx: GuiContext): { dispose(): void } {
-  const sessions = ctx.GetService("Sessions") as GuiSessionsService
-  const server = ctx.GetService("Server") as GuiServerService
-  const composer = ctx.GetService("Composer") as GuiComposerService
-  const toast = ctx.GetService("Toast") as GuiToastService
-  const dialog = getService<GuiDialogService>(ctx, "Dialog")
+export function createGuiController(ctx: WindowContext): { dispose(): void } {
+  const sessions = ctx.GetService("Sessions")
+  const server = ctx.GetService("Server")
+  const composer = ctx.GetService("Composer")
+  const toast = ctx.GetService("Toast")
+  const dialog = getService<DialogService>(ctx, "Dialog")
 
   let rawOptions: Readonly<Record<string, unknown>> = ctx.options
   const opts = resolveOptions(rawOptions, parseDisabledPaths)
@@ -107,7 +95,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
   }
   notifyOptionWarnings(rawOptions)
 
-  const storeService = getService<GuiStoreService>(ctx, "Store")
+  const storeService = getService<StoreService>(ctx, "Store")
   const storeValue = storeService && typeof storeService.Value === "function"
     ? storeService.Value<GhostRuntimeState>("state", initialGhostState(opts))
     : undefined
@@ -129,7 +117,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
   const usage = createUsage()
   const turns = createTurnTracker()
   const suggestions = new Map<string, Suggestion>()
-  const reverted = new Set<string>()
+  const revertState = new Map<string, boolean>()
   const predictions = new Map<string, Prediction>()
   let acceptedSuggestions = new WeakSet<Suggestion>()
 
@@ -142,36 +130,32 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
   let pathResolution: Promise<void> = Promise.resolve()
   let optionsReloadTimers: ReturnType<typeof setTimeout>[] = []
 
-  const currentSession = (): GuiSession | null => sessions.Routed()
+  const currentSession = (): Session | null => sessions.Routed()
   const currentKey = (): string | undefined => {
     const session = currentSession()
     return session ? sessionKey(session) : undefined
   }
   const isCurrentKey = (key: string) => currentKey() === key
-  const findSession = (sessionID: string, serverID?: string): GuiSession | null => {
-    const known = sessions.Get?.(sessionID, serverID)
+  const findSession = (sessionID: string, serverID?: string): Session | null => {
+    const known = sessions.Get(sessionID, serverID)
     if (known) return known
     const routed = currentSession()
     return routed && routed.id === sessionID && (!serverID || routed.serverId === serverID) ? routed : null
   }
-  const latestSession = (session: GuiSession): GuiSession =>
+  const latestSession = (session: Session): Session =>
     findSession(session.id, session.serverId) ?? session
-  const isReverted = (session: GuiSession): boolean => {
+  const isReverted = (session: Session): boolean => {
     const key = sessionKey(session)
-    const state = (session as { revert?: unknown }).revert
-    if (state === null) {
-      reverted.delete(key)
-      return false
-    }
-    if (state !== undefined) {
-      reverted.add(key)
-      return true
-    }
-    return reverted.has(key)
+    const known = revertState.get(key)
+    if (known !== undefined) return known
+    // Documented session.revert.* events are authoritative. The internal revert
+    // field is only a fallback for a session already reverted before this plugin loaded.
+    const internal = (session as Session & { revert?: unknown }).revert
+    return internal !== undefined && internal !== null
   }
-  const isDisabledSession = (session: GuiSession) =>
+  const isDisabledSession = (session: Session) =>
     disabledPaths.length > 0 && isDisabledDirectory(session.directory, disabledPaths)
-  const canGenerate = (session: GuiSession) => {
+  const canGenerate = (session: Session) => {
     const live = latestSession(session)
     return (
       !disposed &&
@@ -181,7 +165,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
       statusOf(live) === "idle"
     )
   }
-  const canSchedule = (session: GuiSession) => {
+  const canSchedule = (session: Session) => {
     const live = latestSession(session)
     return !disposed && stateStorage.get().enabled && !isReverted(live) && statusOf(live) === "idle"
   }
@@ -195,7 +179,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     if (stateStorage.get().debug) notify(formatDiagnostic(entry))
   })
 
-  const pickerOpen = () => composer.Picker?.() != null
+  const pickerOpen = () => composer.Picker() != null
 
   const displayStatusFor = (current: Suggestion, session = currentSession()): string => {
     if (!session || current.sessionKey !== sessionKey(session)) return "session changed"
@@ -304,7 +288,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     notify("Suggestions unavailable: session messages could not sync.", "error")
   }
 
-  const fetchMessages = async (session: GuiSession): Promise<GuiMessage[]> => {
+  const fetchMessages = async (session: Session): Promise<GuiMessage[]> => {
     const response = await server.RequestAsync<unknown>(
       "GET",
       `/api/session/${server.EncodeUri(session.id)}/message?order=desc&limit=${Math.max(30, opts.recentMessages + 5)}`,
@@ -354,7 +338,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
   })
 
   const rpcGenerate = async (
-    session: GuiSession,
+    session: Session,
     input: { prompt: string; model: { providerID: string; id: string; variant?: string } },
     requestOptions?: { signal?: AbortSignal },
   ): Promise<{ text: string }> => {
@@ -383,7 +367,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     return { text }
   }
 
-  const clientFor = (session: GuiSession) => {
+  const clientFor = (session: Session) => {
     const location = locationFor(session)
     return {
       model: {
@@ -433,7 +417,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     }
   }
 
-  const generate = async (session: GuiSession, signal: AbortSignal, run: number, prediction: Prediction): Promise<void> => {
+  const generate = async (session: Session, signal: AbortSignal, run: number, prediction: Prediction): Promise<void> => {
     await pathResolution
     const live = latestSession(session)
     if (signal.aborted || run !== prediction.runId || !canGenerate(live)) return
@@ -467,7 +451,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     }
   }
 
-  const predict = async (session: GuiSession): Promise<void> => {
+  const predict = async (session: Session): Promise<void> => {
     const live = latestSession(session)
     if (!canSchedule(live)) return
     const key = sessionKey(live)
@@ -490,7 +474,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     }
   }
 
-  const schedulePrediction = (session: GuiSession) => {
+  const schedulePrediction = (session: Session) => {
     if (!canSchedule(session)) return
     const live = latestSession(session)
     const key = sessionKey(live)
@@ -503,9 +487,9 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     }, opts.idleDelayMs)
   }
 
-  const canAccept = (session: GuiSession | null = currentSession()): boolean => {
+  const canAccept = (session: Session | null = currentSession()): boolean => {
     if (disposed || !stateStorage.get().enabled || !session) return false
-    if (dialog?.AnyOpen?.()) return false
+    if (dialog?.AnyOpen()) return false
     if (statusOf(session) !== "idle" || isReverted(session) || !composer.Active() || composer.Composing() || pickerOpen() || composer.Text() !== "") return false
     const current = suggestions.get(sessionKey(session))
     return !!current && current.sessionKey === sessionKey(session)
@@ -594,9 +578,9 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     doctor: checkModels,
   })
 
-  const acceptContributions: Array<{ Withdraw?(): void }> = []
+  const acceptContributions: Contribution[] = []
   const registerAcceptCommands = () => {
-    for (const contribution of acceptContributions) contribution.Withdraw?.()
+    for (const contribution of acceptContributions) contribution.Withdraw()
     acceptContributions.length = 0
     opts.acceptKeys.forEach((key, index) => {
       const id = index === 0 ? "accept" : `accept-${key}`
@@ -611,9 +595,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
         enabled: () => canAccept(sessions.Routed()),
         run: () => (accept(true) ? undefined : false),
       })
-      if (result && typeof result === "object" && "Withdraw" in result && typeof result.Withdraw === "function") {
-        acceptContributions.push(result as GuiCommandContribution)
-      }
+      acceptContributions.push(result)
     })
   }
   registerAcceptCommands()
@@ -672,7 +654,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     if (session) schedulePrediction(session)
   }
 
-  const onExecutionStarted = (session: GuiSession) => {
+  const onExecutionStarted = (session: Session) => {
     cancelPredictionForKey(sessionKey(session))
   }
 
@@ -699,17 +681,17 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
 
   composer.TextChanged.Connect(() => syncGhost())
   composer.FocusChanged.Connect(() => syncGhost())
-  composer.PickerChanged?.Connect(() => syncGhost())
+  composer.PickerChanged.Connect(() => syncGhost())
 
   server.OnEvent<unknown>("session.", { server: "*" }).Connect((event) => {
     const sessionID = eventSessionID(event.data)
     if (!sessionID) return
     const action = sessionEventAction(event.type, event.data)
     if (action.type === "ignore") return
-    const eventKey = (event as { serverId?: string }).serverId ? `${(event as { serverId?: string }).serverId}\n${sessionID}` : undefined
+    const eventKey = event.serverId ? `${event.serverId}\n${sessionID}` : undefined
     if (action.type === "deleted") {
       if (eventKey) {
-        reverted.delete(eventKey)
+        revertState.delete(eventKey)
         turns.clear(eventKey)
         cancelPredictionForKey(eventKey)
         suggestions.delete(eventKey)
@@ -717,7 +699,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
         const session = findSession(sessionID, event.serverId)
         if (session) {
           const key = sessionKey(session)
-          reverted.delete(key)
+          revertState.delete(key)
           turns.clear(key)
           cancelPredictionForKey(key)
           suggestions.delete(key)
@@ -729,14 +711,14 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     if (!session) return
     const key = sessionKey(session)
     if (action.type === "cancel") {
-      if (event.type === "session.execution.started") reverted.delete(key)
+      if (event.type === "session.execution.started") revertState.set(key, false)
       onExecutionStarted(session)
     } else if (action.type === "revert") {
-      reverted.add(key)
+      revertState.set(key, true)
       turns.clear(key)
       cancelPredictionForKey(key)
     } else if (action.type === "revert-cleared") {
-      reverted.delete(key)
+      revertState.set(key, false)
       schedulePrediction(session)
     } else if (action.type === "schedule") schedulePrediction(session)
   })
@@ -763,7 +745,7 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
     for (const key of [...predictions.keys()]) interruptPrediction(key)
     predictions.clear()
     suggestions.clear()
-    reverted.clear()
+    revertState.clear()
     if (lastGhost !== undefined) {
       lastGhost = undefined
       try {
@@ -773,6 +755,6 @@ export function createGuiController(ctx: GuiContext): { dispose(): void } {
       }
     }
   }
-  ctx.Disposing?.Connect(() => dispose())
+  ctx.Disposing.Connect(() => dispose())
   return { dispose }
 }

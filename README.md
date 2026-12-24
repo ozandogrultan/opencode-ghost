@@ -148,7 +148,7 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 ### OpenCode Desktop (experimental)
 
 The same package contains `gui/plugin.toml` (exported as `./gui-experimental`)
-and a prebuilt `gui/index.js` window plugin. The Desktop plugin calls Ghost's
+and a bundled `gui/index.js` window plugin. The Desktop plugin calls Ghost's
 server RPC (`ghost.generate`), which uses OpenCode's stateless `generate.text`
 endpoint, so it reuses the same model selection, fallback, prompt and reply
 normalization as the TUI plugin.
@@ -434,9 +434,10 @@ bash scripts/changelog.sh check
 ```
 
 The TUI plugin ships TSX source that opencode's runtime transpiles. The
-Desktop window plugin must be bundled: `bun run build:gui` writes `gui/index.js`
-and syncs the manifest version from `package.json`. `prepublishOnly` rebuilds it
-before publishing.
+Desktop window plugin must be bundled: `bun run build:gui` writes the ignored
+`gui/index.js` and syncs the manifest version from `package.json`. Install,
+test and package steps rebuild it, and the generated file starts with a
+"do not edit" header.
 
 ## More OpenCode plugins
 

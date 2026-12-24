@@ -1,19 +1,5 @@
 import { expect, test } from "bun:test"
-import { createGuiController } from "../src/gui/controller"
-import type {
-  GuiCommandSpec,
-  GuiComposerService,
-  GuiContext,
-  GuiDialogService,
-  GuiServerEvent,
-  GuiServerResponse,
-  GuiServerService,
-  GuiSession,
-  GuiSessionsService,
-  GuiSignal,
-  GuiStoreService,
-  GuiToastService,
-} from "../src/gui/types"
+import { createGuiController } from "./controller"
 
 const tick = (ms = 20) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -23,9 +9,9 @@ function createSignal<T extends unknown[]>() {
     signal: {
       Connect(callback: (...args: T) => void) {
         listeners.add(callback)
-        return { dispose: () => listeners.delete(callback) }
+        return { Connected: true, Disconnect: () => listeners.delete(callback) }
       },
-    } satisfies GuiSignal<T>,
+    } as unknown as Signal<T>,
     fire(...args: T) {
       for (const listener of [...listeners]) listener(...args)
     },
@@ -40,7 +26,7 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-function enabled(spec: GuiCommandSpec | undefined): boolean {
+function enabled(spec: CommandSpec | undefined): boolean {
   const value = spec?.enabled
   return typeof value === "function" ? value() : value === true
 }
@@ -69,14 +55,14 @@ const MESSAGES = [
 type HarnessConfig = {
   resolvePaths?: string[]
   resolvePathsGate?: ReturnType<typeof deferred<void>>
-  store?: GuiStoreService
+  store?: StoreService
   serverOptions?: Record<string, unknown>
 }
 
 function createStoreService() {
   const values = new Map<string, unknown>()
   const signals = new Map<string, ReturnType<typeof createSignal<[unknown]>>>()
-  const service: GuiStoreService = {
+  const service = {
     Value<T>(name: string, defaultValue: T) {
       if (!values.has(name)) values.set(name, defaultValue)
       let signal = signals.get(name)
@@ -90,18 +76,20 @@ function createStoreService() {
           values.set(name, value)
           signal!.fire(value)
         },
-        Changed: signal.signal as GuiSignal<[T]>,
+        Changed: signal.signal as Signal<[T]>,
       }
     },
-  }
+  } as unknown as StoreService
   return { service, values }
 }
 
 function harness(options: Record<string, unknown> = {}, config: HarnessConfig = {}) {
-  let routed: GuiSession = {
+  let routed: Session = {
     id: "session-1",
     serverId: "local",
     directory: "/project",
+    title: "Test",
+    cost: 0,
     busy: false,
     version: 1,
     messagesVersion: 1,
@@ -109,9 +97,9 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     providerId: "stub",
     modelId: "small",
   }
-  const changed = createSignal<[GuiSession]>()
-  const routedChanged = createSignal<[GuiSession | undefined]>()
-  const serverEvents = createSignal<[GuiServerEvent<unknown>]>()
+  const changed = createSignal<[Session]>()
+  const routedChanged = createSignal<[Session | undefined]>()
+  const serverEvents = createSignal<[ServerEvent<unknown>]>()
   const textChanged = createSignal<[string]>()
   const focusChanged = createSignal<[boolean]>()
   const pickerChanged = createSignal<[string | null | undefined]>()
@@ -124,7 +112,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   let messages = [...MESSAGES]
   let dialogOpen = false
   const ghostWrites: Array<string | undefined> = []
-  const commands: GuiCommandSpec[] = []
+  const commands: CommandSpec[] = []
   const toasts: Array<{ title: string; description: string; variant?: string }> = []
   const alerts: Array<{ title: string; body?: string }> = []
   const rpcCalls: Array<{ model: { providerID: string; id: string; variant?: string }; prompt: string }> = []
@@ -140,17 +128,17 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     ...options,
   }
 
-  const knownSessions = new Map<string, GuiSession>([["local\nsession-1", routed]])
-  const sessions: GuiSessionsService = {
+  const knownSessions = new Map<string, Session>([["local\nsession-1", routed]])
+  const sessions = {
     Routed: () => routed,
-    Get: (sessionId, server) => knownSessions.get(`${server ?? routed.serverId}\n${sessionId}`) ?? null,
+    Get: (sessionId: string, server?: string) => knownSessions.get(`${server ?? routed.serverId}\n${sessionId}`) ?? null,
     Changed: changed.signal,
     RoutedChanged: routedChanged.signal,
-  }
-  const composer: GuiComposerService = {
+  } as unknown as SessionsService
+  const composer = {
     Active: () => true,
     Text: () => text,
-    InsertText: (value) => {
+    InsertText: (value: string) => {
       text += value
       textChanged.fire(text)
     },
@@ -162,7 +150,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     Composing: () => false,
     Picker: () => picker,
     PickerChanged: pickerChanged.signal,
-    SetGhostText: (value) => {
+    SetGhostText: (value?: string) => {
       ghost = value
       ghostWrites.push(value)
     },
@@ -172,8 +160,8 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     },
     TextChanged: textChanged.signal,
     FocusChanged: focusChanged.signal,
-  }
-  const server: GuiServerService = {
+  } as unknown as ComposerService
+  const server = {
     async RequestAsync<T>(_method: "GET", path: string) {
       let data: unknown
       if (path.includes("/message")) {
@@ -186,7 +174,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
         requests.model++
         data = [MODEL]
       }
-      return { ok: true, status: 200, text: "", json: { data } as T } satisfies GuiServerResponse<T>
+      return { ok: true, status: 200, text: "", json: { data } as T } satisfies ServerResponse<T>
     },
     async RpcAsync<T>(_rpcId: string, _method: string, input?: unknown) {
       if (_method === "resolvePaths") {
@@ -194,7 +182,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
         if (config.resolvePathsGate) await config.resolvePathsGate.promise
         const paths = config.resolvePaths
           ?? ((input as { paths?: unknown }).paths as unknown[]).filter((value): value is string => typeof value === "string")
-        return { ok: true, status: 200, text: "", json: { output: { paths, invalid: [] } } as T } satisfies GuiServerResponse<T>
+        return { ok: true, status: 200, text: "", json: { output: { paths, invalid: [] } } as T } satisfies ServerResponse<T>
       }
       if (_method === "options") {
         return {
@@ -202,35 +190,35 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
           status: 200,
           text: "",
           json: { output: { options: config.serverOptions ?? serverOptions } } as T,
-        } satisfies GuiServerResponse<T>
+        } satisfies ServerResponse<T>
       }
       rpcCalls.push(input as (typeof rpcCalls)[number])
       if (rpcGate) await rpcGate.promise
       const json = { output: { text: rpcText } } as T
-      return { ok: true, status: 200, text: JSON.stringify(json), json } satisfies GuiServerResponse<T>
+      return { ok: true, status: 200, text: JSON.stringify(json), json } satisfies ServerResponse<T>
     },
-    OnEvent: (() => serverEvents.signal) as GuiServerService["OnEvent"],
-    EncodeUri: (value) => encodeURIComponent(value),
-  }
-  const toast: GuiToastService = {
-    Show: (spec) => {
+    OnEvent: (() => serverEvents.signal) as ServerService["OnEvent"],
+    EncodeUri: (value: string) => encodeURIComponent(value),
+  } as unknown as ServerService
+  const toast = {
+    Show: (spec: { title: string; description: string; variant?: string }) => {
       toasts.push(spec)
       return {}
     },
-  }
-  const dialog: GuiDialogService = {
+  } as unknown as ToastService
+  const dialog = {
     AnyOpen: () => dialogOpen,
-    AlertAsync: async (spec) => {
+    AlertAsync: async (spec: { title: string; body?: string }) => {
       alerts.push(spec)
     },
-  }
+  } as unknown as DialogService
   const store = config.store ? undefined : createStoreService()
   const storeService = config.store ?? store!.service
   const initialOptions = { model: "stub/small", idleDelayMs: 5, acceptKeys: ["tab", "right"], maxChars: 200, ...options }
   serverOptions = { ...initialOptions }
   const ctx = {
     options: initialOptions,
-    AddCommand: (spec: GuiCommandSpec) => {
+    AddCommand: (spec: CommandSpec) => {
       commands.push(spec)
       return {
         Withdraw: () => {
@@ -248,7 +236,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
                 : name === "Store" ? storeService
                   : {},
     Disposing: disposing.signal,
-  } as unknown as GuiContext
+  } as unknown as WindowContext
   const controller = createGuiController(ctx)
   return {
     controller,
@@ -300,20 +288,20 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     setRpcText(value: string) {
       rpcText = value
     },
-    updateSession(patch: Partial<GuiSession>) {
+    updateSession(patch: Partial<Session> & { revert?: unknown }) {
       routed = { ...routed, ...patch }
       knownSessions.set(`${routed.serverId}\n${routed.id}`, routed)
       changed.fire(routed)
     },
-    addSession(session: GuiSession) {
+    addSession(session: Session) {
       knownSessions.set(`${session.serverId}\n${session.id}`, session)
     },
-    changeSession(session: GuiSession) {
+    changeSession(session: Session) {
       knownSessions.set(`${session.serverId}\n${session.id}`, session)
       changed.fire(session)
     },
-    route(session: GuiSession | null) {
-      routed = session as GuiSession
+    route(session: Session | null) {
+      routed = session as Session
       if (session) knownSessions.set(`${session.serverId}\n${session.id}`, session)
       routedChanged.fire(session ?? undefined)
     },
@@ -683,10 +671,12 @@ test("Desktop ignores duplicate completion scheduling while a prediction is in f
 test("Desktop keeps suggestions per session and generates for background completions", async () => {
   const h = harness({ idleDelayMs: 0 })
   const first = h.session
-  const second: GuiSession = {
+  const second: Session = {
     id: "session-2",
     serverId: "local",
     directory: "/project-two",
+    title: "Test two",
+    cost: 0,
     busy: false,
     version: 1,
     messagesVersion: 1,
@@ -774,6 +764,26 @@ test("Desktop clears and blocks suggestions while a session is reverted", async 
     })
     await tick(20)
     expect(h.rpcCalls).toHaveLength(2)
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop treats documented revert events as authoritative and internal revert as startup fallback", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const fire = (type: string, data: unknown) =>
+    h.serverEvents.fire({ type, serverId: "local", data })
+  try {
+    h.changeSession({ ...h.session, revert: { messageID: "a-0" } } as Session & { revert?: unknown })
+    fire("session.execution.succeeded", { sessionID: "session-1" })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(0)
+    expect(h.ghost).toBeUndefined()
+
+    fire("session.revert.cleared", { sessionID: "session-1" })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(1)
     expect(h.ghost).toBe("run the tests")
   } finally {
     h.controller.dispose()

@@ -12,10 +12,11 @@ bun install
 ```
 
 `src/` holds the V2 TUI plugin, server RPC and shared helpers; `gui/` holds the
-OpenCode Desktop window plugin and its built `index.js`; `test/` holds the bun
+OpenCode Desktop window plugin sources and manifest; `test/` holds the bun
 tests; `tests/changelog.sh` and `scripts/changelog.sh` own the release
 bookkeeping. TUI TSX is transpiled by `opencode` at load time, while the Desktop
-window plugin is bundled with `bun run build:gui`.
+window plugin is bundled with `bun run build:gui`. Its generated `gui/index.js`
+is ignored by git and rebuilt on install, test and package steps.
 
 ## Before you open a PR
 

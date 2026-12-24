@@ -45,16 +45,17 @@
     "opencode": ">=2.4.0"
   },
   "scripts": {
-    "prepare": "husky",
-    "test": "bun test && bash tests/changelog.sh",
-    "test:unit": "bun test",
+    "prepare": "husky && bun run build:gui",
+    "test": "bun run test:unit && bash tests/changelog.sh",
+    "test:unit": "bun run build:gui && bun test",
     "test:changelog": "bash tests/changelog.sh",
     "eval": "bun test/eval/run.ts",
     "build": "bun run build:gui",
     "build:gui": "bun scripts/build-gui.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui/tsconfig.json",
     "lint:sh": "for script in install.sh tests/*.sh scripts/*.sh; do bash -n \"$script\" || exit; done && node --check scripts/install.mjs && node --check scripts/build-gui.ts",
-    "prepublishOnly": "bun run test && bun run typecheck && bun run build:gui"
+    "prepublishOnly": "bun run test && bun run typecheck",
+    "prepack": "bun run build:gui"
   },
   "dependencies": {
     "@opentui/core": "^0.9.7",
