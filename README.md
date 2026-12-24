@@ -14,8 +14,7 @@ An **OpenCode V2 plugin for the TUI and OpenCode Desktop** providing next-prompt
 suggestions, in the style of Claude Code: after each turn a small model reads
 the recent conversation and writes the message you would most likely send next,
 shown as a dimmed inline ghost in the empty composer with
-<kbd>Tab</kbd>/<kbd>→</kbd> to accept it. One package provides the TUI plugin,
-the Desktop GUI plugin and the shared server RPC it uses.
+<kbd>Tab</kbd>/<kbd>→</kbd> to accept it.
 
 > Why "ghost": it writes the line you were about to type, then waits for you to
 > take it.
@@ -28,8 +27,7 @@ the Desktop GUI plugin and the shared server RPC it uses.
 </p>
 
 **Install:** add `"opencode-ghost"` to `plugins` in `~/.config/opencode/cli.json`
-and restart opencode ([details](#install)). OpenCode Desktop loads the same
-package through its `./gui-experimental` export ([Desktop details](#opencode-desktop-experimental)).
+and restart opencode ([details](#install)).
 
 ## What it does
 
@@ -62,9 +60,7 @@ Install both: each activates only in its own domain, with no key conflicts.
 
 ## Requirements
 
-- [opencode](https://opencode.ai) v2 (TUI plugins) and, for the experimental
-  Desktop GUI plugin, an OpenCode Desktop build supporting GUI plugin contract
-  1.22.
+- [opencode](https://opencode.ai) v2 TUI/Desktop v2.6.7+.
 - A provider/model and authentication method that support OpenCode's stateless
   `generate.text` endpoint. Set `model` explicitly if no default small model is available.
 
@@ -147,44 +143,14 @@ copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
 
 ### OpenCode Desktop (experimental)
 
-The same package contains `gui/plugin.toml` (exported as `./gui-experimental`)
-and a bundled `gui/index.js` window plugin. The Desktop plugin calls Ghost's
-server RPC (`ghost.generate`), which uses OpenCode's stateless `generate.text`
-endpoint, so it reuses the same model selection, fallback, prompt and reply
-normalization as the TUI plugin.
+The same package contains TUI and Desktop plugin.
 
-Register the package in the OpenCode Desktop plugin configuration using the
-same `plugins` array and object options shown above:
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "opencode-ghost",
-      "options": { "model": "openai/gpt-6-luna-fast" }
-    }
-  ]
-}
-```
-
-For a local checkout, point `"package"` at the repository root, not at `src`.
 On first load OpenCode Desktop asks you to allow the `Ghost` plugin
-(`server-rpc` capability); enable it to activate suggestions. After a turn
-finishes, the suggestion appears as dimmed inline ghost text in the active
-empty composer. Press the first `acceptKeys` entry (default `Tab`) to insert it
-as editable text; it is never submitted automatically. Typing hides the ghost
-and emptying the composer restores it without another model call, including
-after accepting the suggestion and deleting or undoing that text.
+(`server-rpc` capability).
 
-Desktop shares the TUI's options, `/suggest` commands (`log`, `doctor`,
-`debug`, `model`, `reset`, toggle), persisted settings, per-session suggestions,
-background completions, revert handling and live config reload. All configured
-`acceptKeys` entries are bound, and `disabledPaths` are resolved by the server
-(`~/...` expansion and symlink canonicalization work on Desktop too).
+Desktop and the TUI share features and options.
 
 The Desktop plugin is experimental and targets GUI plugin contract 1.22.
-Suggestions depend on the Desktop build exposing the model catalog, message
-history, composer ghost text, and server RPC services used here.
 
 ## Options
 
@@ -193,7 +159,7 @@ history, composer ghost text, and server RPC services used here.
 | `enabled`        | `boolean`  | `true`              | Initial state; `/suggest` toggles it at runtime (persisted).  |
 | `model`          | `string`   | OpenCode small default | Explicit `provider/model` or `provider/model@variant` override. Otherwise uses the effective title-agent model or OpenCode's small-model selection policy. |
 | `fallbackModels` | `string[]` | `[]` | Ordered backup models, each with an optional `@variant`. Only list providers you trust with the recent conversation. |
-| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...` and symlink canonicalization (resolved by the server on Desktop). |
+| `disabledPaths`  | `string[]` | `[]` | Directories where suggestions are disabled, including their subdirectories. Supports `~/...` and symlink canonicalization. |
 | `acceptKeys`     | `string[]` | `["tab", "right"]`  | Key names as reported by the terminal (`tab`, `right`, ...). Modifier aliases (`meta`, `option`, `cmd`, `control`) are normalised; keys with unknown modifiers are ignored. |
 | `maxChars`       | `number`   | `120`               | Requested response character budget and maximum displayed suggestion length. |
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
@@ -433,11 +399,8 @@ bun run lint:sh
 bash scripts/changelog.sh check
 ```
 
-The TUI plugin ships TSX source that opencode's runtime transpiles. The
-Desktop window plugin must be bundled: `bun run build:gui` writes the ignored
-`gui/index.js` and syncs the manifest version from `package.json`. Install,
-test and package steps rebuild it, and the generated file starts with a
-"do not edit" header.
+The TUI plugin can be run without build step. The Desktop window plugin must be bundled:
+`bun run build:gui` writes generated `gui/index.js`. Install, test and package steps rebuild it.
 
 ## More OpenCode plugins
 
