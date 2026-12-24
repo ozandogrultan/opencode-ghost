@@ -1,89 +1,63 @@
 # Headless OpenCode Desktop setup and debugging
 
-OpenCode Desktop (the Rune app / `opencode.appimage`) can run without a display.
-Two paths are useful:
-
-- **`opencode-drive`** for scripted end-to-end UI tests with a simulated model,
-  isolated profile, screenshots, and optional MP4/replay export.
-- **Rune tooling flags** for quick offscreen snapshots, element trees, and
-  debugging of one launch.
-
-Both paths use Mesa lavapipe (`VK_ICD_FILENAMES`) for CPU rendering on Linux, so
-no GPU, Wayland session, or Xvfb is required.
+OpenCode Desktop can be driven without a physical display or GPU. Use the
+scripted UI host (`opencode-drive`) for repeatable verification, or the Desktop
+binary's Rune tooling flags for one-off snapshots and inspection. The approaches
+are primarily Linux-tested; on macOS and Windows the same ideas apply, but the
+binary path, display/CI setup, and environment isolation differ.
 
 ## Requirements
 
-- Bun 1.3.14 or newer.
-- OpenCode V2 CLI (`opencode` or `opencode2`) on `PATH`.
-- OpenCode Desktop binary: either an installed `opencode-desktop`, an extracted
-  AppImage, or the AppImage file itself.
-- Optional: `ffmpeg` on `PATH` for `--export video` or `--export replay`.
-- Network access to install npm packages on first setup.
+- A recent Bun runtime.
+- OpenCode V2 CLI (`opencode` or `opencode2`) available on `PATH` or passed as
+  an explicit command.
+- An OpenCode Desktop executable: installed desktop app, an extracted binary, or
+  a platform package that can be launched from a path.
+- Optional: `ffmpeg` for replay/video export.
+- Network access on first install for Bun packages.
 
-Useful Nix packages if a non-mocked display or host input tooling is needed:
+Use an isolated scratch directory for driver scripts and an isolated profile for
+all home/config/data/state paths. Never run write-capable tests against a normal
+profile.
+
+## 1. Scripted UI host with opencode-drive
+
+Create a scratch Node/Bun project outside this repository and install the driver
+packages:
 
 ```sh
-nix shell nixpkgs#ffmpeg nixpkgs#xvfb-run nixpkgs#xdotool nixpkgs#imagemagick
+mkdir -p "$HOME/opencode-desktop-drive"
+cd "$HOME/opencode-desktop-drive"
+bun add effect opencode-drive
 ```
 
-## 1. Scripted GUI host with opencode-drive
-
-Create a scratch project outside the repository:
-
-```sh
-mkdir -p /tmp/opencode-desktop-drive
-cd /tmp/opencode-desktop-drive
-cat > package.json <<'EOF'
-{
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "effect": "4.0.1",
-    "opencode-drive": "3.1.0"
-  }
-}
-EOF
-bun install
-```
-
-Write a minimal GUI drive script (`drive.ts`). Pass a built Desktop binary via
-`gui({ binary })`; the AppImage path also works on this machine. Config entries
-use the package path so the Desktop GUI plugin resolves through
-`./gui-experimental`, and the first launch needs the plugin trust dialog
-accepted with `plugin-trust-enable`.
+A minimal drive script defines a deterministic project, plugin configuration,
+a Desktop host, and a simulated LLM host. Substitute local placeholder paths for
+the Desktop executable, OpenCode CLI, and plugin package:
 
 ```ts
 import { Effect } from "effect"
 import { Llm, OpenCodeDriver, gui, llm } from "opencode-drive"
 
-const workspace = "/var/home/user1/Projects/opencode-ghost"
-const desktop = "/var/home/user1/AppImages/opencode.appimage"
-const ghostToken = "GHOST_ACCEPT_42"
-
 export default OpenCodeDriver.use(
   {
     project: {
-      name: "ghost-desktop-check",
-      files: { "README.md": "# Ghost desktop check\n" },
+      name: "desktop-plugin-check",
+      files: { "README.md": "# Desktop plugin check\n" },
     },
     config: {
       plugins: [
         {
-          package: workspace,
-          options: {
-            model: "simulation/gpt-sim-model",
-            idleDelayMs: 10,
-            acceptKeys: ["tab"],
-            maxChars: 200,
-          },
+          package: "<absolute-path-to-plugin-package>",
+          options: { model: "simulation/gpt-sim-model", idleDelayMs: 10 },
         },
       ],
     },
-    opencode: { command: ["/var/home/user1/.npm-global/bin/opencode"] },
+    opencode: { command: ["<path-to-opencode-cli>"] },
     keepArtifacts: true,
     hosts: {
       desktop: gui({
-        binary: desktop,
+        binary: "<path-to-opencode-desktop-binary>",
         viewport: { width: 1280, height: 800 },
         timeout: 90_000,
       }),
@@ -92,116 +66,154 @@ export default OpenCodeDriver.use(
   },
   ({ hosts, artifacts }) =>
     Effect.gen(function* () {
-      const enable = yield* hosts.desktop.getElement("plugin-trust-enable", { timeout: 30_000 })
-      yield* hosts.desktop.click(enable)
+      // Fresh Desktop profiles show the plugin trust prompt first.
+      const allow = yield* hosts.desktop.getElement("plugin-trust-enable", { timeout: 30_000 })
+      yield* hosts.desktop.click(allow)
 
-      // One queue() call is one future model response, not one text part.
-      yield* hosts.llm.queue(Llm.text("I added the test. The suite passes."))
-      yield* hosts.llm.queue(Llm.text(ghostToken))
-
+      // One queue call is one future response; each response is a distinct turn.
+      yield* hosts.llm.queue(Llm.text("The turn completed."))
+      yield* hosts.llm.queue(Llm.text("run the tests"))
       yield* hosts.desktop.submit("Add a test")
-      yield* hosts.desktop.waitFor("The suite passes.", { timeout: 45_000 })
+      yield* hosts.desktop.waitFor("The turn completed.", { timeout: 45_000 })
       yield* Effect.sleep("2 seconds")
 
-      // Inline ghost/overlay text may not appear in the semantic UI snapshot.
-      // Use a screenshot when the assertion is visual.
+      // Ghost/placeholder text may not exist in semantic snapshots. Inspect
+      // screenshots when asserting visual output.
       yield* hosts.desktop.screenshot("ghost-visible")
       yield* hosts.desktop.press("tab")
       yield* Effect.sleep("500 millis")
       yield* hosts.desktop.screenshot("accepted")
-
       yield* Effect.log(`artifacts=${artifacts}`)
     }),
 )
 ```
 
-Run and typecheck it:
+Run and validate the script:
 
 ```sh
-./node_modules/.bin/opencode-drive check ./drive.ts
-./node_modules/.bin/opencode-drive run ./drive.ts
-./node_modules/.bin/opencode-drive run ./drive.ts --export replay,video
+bunx opencode-drive check ./drive.ts
+bunx opencode-drive run ./drive.ts
+bunx opencode-drive run ./drive.ts --export replay,video
 ```
 
-What the run writes:
+What `opencode-drive` gives you:
 
-- artifacts: `/tmp/opencode-drive/run-<uuid>/` when `keepArtifacts: true`;
-- screenshots and recordings: `/tmp/opencode-drive/output/run-<uuid>/`;
-- service logs: `<artifacts>/logs/service.stdout.log` and
-  `service.stderr.log`;
-- server log: `<artifacts>/logs/opencode/log/opencode.log`;
-- Desktop logs: `<artifacts>/hosts/desktop/logs/rune.stdout.log` and
-  `rune.stderr.log`.
+- An isolated project, HOME, config, data, state, and simulated LLM for every
+  run.
+- Deterministic model responses without live provider credentials.
+- Semantic actions (`submit`, `type`, `press`, `enter`, `arrow`, `click`,
+  `focus`), text waits, screenshots, and optional replay/video export.
+- A run artifact directory reported by `artifacts=` in the log. By default the
+  driver keeps screenshots and recordings alongside its run output; locate them
+  from the printed path instead of assuming a fixed OS directory.
+- Service logs under the artifact directory: `logs/service.stdout.log`,
+  `logs/service.stderr.log`, `logs/opencode/log/opencode.log`, and
+  `hosts/desktop/logs/rune.stdout.log` / `rune.stderr.log`.
 
-For a TUI host instead of Desktop, swap `gui({...})` for
+For a TUI host, replace `gui({ ... })` with
 `tui({ viewport: { cols: 118, rows: 34 } })`; the same LLM queue, actions, waits,
-and screenshots apply.
+and screenshot flow apply.
 
-### Common gotchas
+### Common driver gotchas
 
-- `hosts.llm.queue(Llm.text("a"), Llm.text("b"))` is one response with two text
-  chunks. Call `hosts.llm.queue(...)` once per response.
-- Wait for the main reply, then sleep briefly before capturing or checking a
-  visual ghost/overlay; a `waitFor()` on ghost-painted text can time out even
-  when the screenshot shows it.
-- The trust dialog is only shown on a fresh isolated profile. Click
-  `plugin-trust-enable` before using the plugin's UI.
-- `--plugin-dir`/dev-folder launching avoids the trust dialog, but package
-  `options` from `opencode.json(c)` are not attached to the direct dev plugin.
-  Use the package config entry above when testing configured options.
-- Run scripts from a temporary project; opencode-drive provides isolated HOME,
-  config, data, and state directories automatically.
+- Keep one response per `hosts.llm.queue(...)` call. Passing multiple outputs in
+  one call creates one response with multiple chunks.
+- Wait for the main reply, then allow a short settle delay before checking or
+  screenshotting a visual ghost/overlay. `waitFor(text)` may time out on
+  placeholder or canvas-painted text that is visible in the image.
+- The trust dialog appears on a fresh profile. Click `plugin-trust-enable`
+  before expecting configured plugin behavior.
+- Loading a plugin through a direct `--plugin-dir` development folder avoids the
+  trust prompt, but package `options` from the OpenCode config are not attached
+  to that direct folder. Use the package config entry when testing options.
+- If an AppImage or packaged launcher is awkward to pass directly as `binary`,
+  use the extracted/installed executable instead.
 
-## 2. Rune built-in headless flags
+## 2. Linux example (not a cross-platform recipe)
 
-The Desktop binary itself supports offscreen capture and inspection:
+On Linux, the Desktop app can often render offscreen with Mesa lavapipe when no
+Vulkan ICD is forced, so neither a GPU nor a display server is needed. If a
+build requires a virtual X display for a direct launch, Xvfb plus `xdotool` and
+ImageMagick is a common fallback; on Nix systems these are available through:
 
 ```sh
-# List built-in scene names.
-/var/home/user1/AppImages/opencode.appimage --list-scenes
-
-# Render a scene offscreen to PNG and dump the element tree.
-/var/home/user1/AppImages/opencode.appimage \
-  --scene session \
-  --snap /tmp/session.png \
-  --tree /tmp/session-tree.json \
-  --at 1 --size 1200x800
-
-# List Rune's complete tooling flag set.
-/var/home/user1/AppImages/opencode.appimage --help
+nix shell nixpkgs#ffmpeg nixpkgs#xvfb-run nixpkgs#xdotool nixpkgs#imagemagick
 ```
 
-Useful flags:
+The author's Linux path used an AppImage/installed Desktop executable and Nix
+only for those optional host tools; treat that as one working example, not a
+requirement.
+
+## 3. macOS and Windows recommendations
+
+- **macOS:** pass the executable inside the installed app bundle (or an
+  installed `opencode-desktop` binary) to `gui({ binary })`. Prefer the
+  scripted driver for headless screenshots; it uses Rune's own image capture
+  rather than X11. If a direct launch needs a desktop, run it on a logged-in
+  macOS CI runner or a local GUI session, and grant any screen-recording
+  permissions required by the runner. There is no Xvfb step.
+- **Windows:** pass the installed `.exe` path to `gui({ binary })`. Run the
+  driver from a native Windows shell. For CI, use an interactive/virtual desktop
+  runner if the app insists on a visible window; no X11 packages are involved.
+  Isolate profile paths using equivalent Windows environment variables rather
+  than Linux XDG variables.
+- **All platforms:** first verify the executable and OpenCode CLI launch
+  normally from a shell, then add the driver's isolated environment. If image
+  capture works but semantic `getElement`/`click` queries differ by app build,
+  prefer screenshots plus keyboard actions or update the driver/app pair.
+
+## 4. Direct Rune tooling flags
+
+Use these when you do not need a full scripted driver run:
+
+```sh
+# Discover built-in scenes and all tooling flags for this build.
+<path-to-desktop-binary> --list-scenes
+<path-to-desktop-binary> --help
+
+# Offscreen render, element tree, and scripted input replay.
+<path-to-desktop-binary> \
+  --scene session \
+  --snap <out-dir>/session.png \
+  --tree <out-dir>/session-tree.json \
+  --at 1 --size 1200x800
+```
+
+Useful flags (confirm against `--help` for your build):
 
 - `--snap OUT.png` — offscreen render at `--at` seconds.
 - `--scene NAME` — start from a named scene.
 - `--tree OUT.json` — element tree with animated values.
-- `--script FILE.json` — replay timestamped input events headlessly.
-- `--inspect-socket PATH` — JSON-RPC control socket (with `--realtime` for
-  headless live driving).
-- `--plugin-dir DIR` — load a plugin folder for one launch without asking.
+- `--script FILE.json` — replay timestamped input events.
+- `--inspect-socket PATH` — JSON-RPC control socket (add `--realtime` for
+  live headless driving where supported).
+- `--plugin-dir DIR` — load a plugin folder for one launch without asking for
+  trust.
 - `--plugin-index` — print plugin locations, state, and contributions.
 - `--plugin-hot` — reload a plugin in place when files are saved.
 
-For isolated direct launches, point `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
-`XDG_CACHE_HOME`, `XDG_STATE_HOME`, and `XDG_RUNTIME_DIR` at temporary
-directories.
+For isolated direct launches, point the platform's profile environment at
+temporary directories: on Linux/macOS use `HOME`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, and `XDG_RUNTIME_DIR` where
+supported; on Windows isolate the user profile and app-data directories.
 
-## Fallback: X11 virtual display
+## 5. Virtual display fallback
 
-If a build or tool cannot run headlessly, use Xvfb with `xdotool` and ImageMagick
-from Nix:
+Only use this when the binary cannot render offscreen. On Linux, Xvfb plus a
+window screenshot tool is sufficient:
 
 ```sh
 nix shell nixpkgs#xvfb-run nixpkgs#xdotool nixpkgs#imagemagick --command \
   xvfb-run -a -s "-screen 0 1440x900x24" sh -c '
-    /path/to/opencode-desktop & pid=$!
+    <path-to-desktop-binary> &
+    pid=$!
     sleep 5
-    import -window root /tmp/opencode.png
-    kill $pid
+    import -window root <out-dir>/desktop.png
+    kill "$pid"
   '
 ```
 
-This is a fallback only; `opencode-drive` is preferred for deterministic
-verification because it also provides the simulated model, semantic actions,
-screenshots, and replay evidence.
+On macOS and Windows, prefer a logged-in CI runner or virtual desktop session
+instead of Xvfb. `opencode-drive` remains the recommended path because it also
+provides isolated profiles, simulated model responses, semantic actions,
+screenshots, logs, and replay evidence.
