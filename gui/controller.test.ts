@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { createGuiController } from "./controller"
+import { isDisabledDirectory, parseDisabledPaths } from "../src/paths"
 
 const tick = (ms = 20) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -55,6 +56,14 @@ const MESSAGES = [
 type HarnessConfig = {
   resolvePaths?: string[]
   resolvePathsGate?: ReturnType<typeof deferred<void>>
+  resolvePathsFail?: boolean
+  resolvePathsDirectory?: string
+  resolvePathsDisabled?: boolean
+  resolvePathsGates?: Array<ReturnType<typeof deferred<void>>>
+  resolvePathsResults?: Array<{ paths: string[]; directory?: string; disabled?: boolean }>
+  optionsGates?: Array<ReturnType<typeof deferred<void>>>
+  serverOptionsByServer?: Record<string, Record<string, unknown>>
+  httpError?: "message" | "agent" | "model"
   store?: StoreService
   serverOptions?: Record<string, unknown>
 }
@@ -117,9 +126,15 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   const alerts: Array<{ title: string; body?: string }> = []
   const rpcCalls: Array<{ model: { providerID: string; id: string; variant?: string }; prompt: string }> = []
   const resolvePathInputs: unknown[] = []
+  const resolvePathOptions: unknown[] = []
+  const rpcOptions: unknown[] = []
   const requests = { message: 0, model: 0, agent: 0 }
   let rpcGate: ReturnType<typeof deferred<void>> | undefined
   let rpcText = "run the tests"
+  let rpcGenerateFail = false
+  let failGhost = false
+  let resolvePathCalls = 0
+  let optionCalls = 0
   let serverOptions: Record<string, unknown> = {
     model: "stub/small",
     idleDelayMs: 5,
@@ -151,10 +166,12 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     Picker: () => picker,
     PickerChanged: pickerChanged.signal,
     SetGhostText: (value?: string) => {
+      if (failGhost) throw new Error("display unavailable")
       ghost = value
       ghostWrites.push(value)
     },
     ClearGhostText: () => {
+      if (failGhost) throw new Error("display unavailable")
       ghost = undefined
       ghostWrites.push(undefined)
     },
@@ -163,37 +180,59 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   } as unknown as ComposerService
   const server = {
     async RequestAsync<T>(_method: "GET", path: string) {
-      let data: unknown
-      if (path.includes("/message")) {
-        requests.message++
-        data = messages
-      } else if (path === "/api/agent") {
-        requests.agent++
-        data = []
-      } else if (path === "/api/model") {
-        requests.model++
-        data = [MODEL]
+      const kind = path.includes("/message") ? "message" : path === "/api/agent" ? "agent" : path === "/api/model" ? "model" : undefined
+      if (kind === "message") requests.message++
+      if (kind === "agent") requests.agent++
+      if (kind === "model") requests.model++
+      if (kind && config.httpError === kind) {
+        return { ok: false, status: 500, text: "boom", error: "boom", json: undefined as T } satisfies ServerResponse<T>
       }
+      let data: unknown
+      if (kind === "message") data = messages
+      else if (kind === "agent") data = []
+      else if (kind === "model") data = [MODEL]
       return { ok: true, status: 200, text: "", json: { data } as T } satisfies ServerResponse<T>
     },
-    async RpcAsync<T>(_rpcId: string, _method: string, input?: unknown) {
+    async RpcAsync<T>(rpcId: string, _method: string, input?: unknown, options?: unknown) {
+      if (rpcId === "ghost") rpcOptions.push({ method: _method, options })
       if (_method === "resolvePaths") {
+        const call = resolvePathCalls++
         resolvePathInputs.push(input)
+        resolvePathOptions.push(options)
         if (config.resolvePathsGate) await config.resolvePathsGate.promise
-        const paths = config.resolvePaths
-          ?? ((input as { paths?: unknown }).paths as unknown[]).filter((value): value is string => typeof value === "string")
-        return { ok: true, status: 200, text: "", json: { output: { paths, invalid: [] } } as T } satisfies ServerResponse<T>
-      }
-      if (_method === "options") {
+        if (config.resolvePathsGates?.[call]) await config.resolvePathsGates[call].promise
+        if (config.resolvePathsFail) {
+          return { ok: false, status: 500, text: "boom", error: "resolve failed", json: undefined as T } satisfies ServerResponse<T>
+        }
+        const response = config.resolvePathsResults?.[call]
+        const paths = response?.paths ?? config.resolvePaths
+          ?? parseDisabledPaths(((input as { paths?: unknown }).paths as unknown[]).filter((value): value is string => typeof value === "string")).paths
+        const directory = response?.directory ?? config.resolvePathsDirectory ?? (input as { directory?: string }).directory
+        const disabled = response?.disabled ?? config.resolvePathsDisabled ?? (directory ? paths.length > 0 && isDisabledDirectory(directory, paths) : undefined)
         return {
           ok: true,
           status: 200,
           text: "",
-          json: { output: { options: config.serverOptions ?? serverOptions } } as T,
+          json: { output: { paths, invalid: [], ...(directory ? { directory } : {}), ...(disabled !== undefined ? { disabled } : {}) } } as T,
+        } satisfies ServerResponse<T>
+      }
+      if (_method === "options") {
+        const call = optionCalls++
+        if (config.optionsGates?.[call]) await config.optionsGates[call].promise
+        const serverId = (options as { server?: string } | undefined)?.server ?? "local"
+        const optionsForServer = config.serverOptionsByServer?.[serverId] ?? config.serverOptions ?? serverOptions
+        return {
+          ok: true,
+          status: 200,
+          text: "",
+          json: { output: { options: optionsForServer } } as T,
         } satisfies ServerResponse<T>
       }
       rpcCalls.push(input as (typeof rpcCalls)[number])
       if (rpcGate) await rpcGate.promise
+      if (rpcGenerateFail) {
+        return { ok: false, status: 500, text: "boom", error: "generate failed", json: undefined as T } satisfies ServerResponse<T>
+      }
       const json = { output: { text: rpcText } } as T
       return { ok: true, status: 200, text: JSON.stringify(json), json } satisfies ServerResponse<T>
     },
@@ -245,6 +284,8 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     alerts,
     rpcCalls,
     resolvePathInputs,
+    resolvePathOptions,
+    rpcOptions,
     requests,
     ghostWrites,
     sessions,
@@ -287,6 +328,12 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     },
     setRpcText(value: string) {
       rpcText = value
+    },
+    setFailGhost(value: boolean) {
+      failGhost = value
+    },
+    setRpcGenerateFail(value: boolean) {
+      rpcGenerateFail = value
     },
     updateSession(patch: Partial<Session> & { revert?: unknown }) {
       routed = { ...routed, ...patch }
@@ -580,53 +627,73 @@ test("Desktop catalogs are cached across turns by location", async () => {
   }
 })
 
-test("Desktop resolves paths through the server RPC and blocks canonical matches", async () => {
+test("Desktop resolves canonical paths and directory state through the server RPC", async () => {
   const h = harness(
     { disabledPaths: ["~/secret"], idleDelayMs: 0 },
     { resolvePaths: ["/home/user/secret"] },
   )
   try {
     h.updateSession({ directory: "/home/user/secret/sub" })
+    await tick(20)
+    expect(h.resolvePathInputs.at(-1)).toEqual({ paths: ["~/secret"], directory: "/home/user/secret/sub" })
+    expect(h.resolvePathOptions.at(-1)).toMatchObject({ server: "local", directory: "/home/user/secret/sub" })
     h.serverEvents.fire({
       type: "session.execution.succeeded",
       serverId: "local",
       data: { sessionID: "session-1" },
     })
     await tick(30)
-    expect(h.resolvePathInputs).toEqual([{ paths: ["~/secret"] }])
     expect(h.rpcCalls).toHaveLength(0)
     expect(h.ghost).toBeUndefined()
     await h.suggest!.run("doctor")
     expect(h.alerts.at(-1)?.body).toBe("Suggestions are disabled for this directory.")
 
     h.updateSession({ directory: "/project" })
-    await tick(20)
+    await tick(10)
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(30)
     expect(h.rpcCalls).toHaveLength(1)
+    expect(h.rpcCalls[0]).toMatchObject({ directory: "/project" })
     expect(h.ghost).toBe("run the tests")
   } finally {
     h.controller.dispose()
   }
 })
 
-test("Desktop follows shared session event policy", async () => {
+test("Desktop follows shared session event policy and recovers after compaction", async () => {
   const h = harness({ idleDelayMs: 0 })
   const fire = (type: string, data: unknown) =>
     h.serverEvents.fire({ type, serverId: "local", data })
   try {
     fire("session.execution.failed", { sessionID: "session-1" })
     await tick(20)
+    expect(h.rpcCalls).toHaveLength(0)
+    expect(h.ghost).toBeUndefined()
+
+    fire("session.execution.succeeded", { sessionID: "session-1" })
+    await tick(20)
     expect(h.rpcCalls).toHaveLength(1)
     expect(h.ghost).toBe("run the tests")
+
+    fire("session.idle", { sessionID: "session-1" })
+    fire("session.status", { sessionID: "session-1", status: { type: "idle" } })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(1)
 
     fire("session.compaction.started", { sessionID: "session-1" })
     expect(h.ghost).toBeUndefined()
-    expect(h.rpcCalls).toHaveLength(1)
-
-    h.setMessages(turnMessages("events-2"))
-    fire("session.execution.interrupted", { sessionID: "session-1" })
+    fire("session.compaction.ended", { sessionID: "session-1" })
     await tick(20)
     expect(h.rpcCalls).toHaveLength(2)
     expect(h.ghost).toBe("run the tests")
+
+    fire("session.execution.interrupted", { sessionID: "session-1" })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(2)
 
     fire("session.status", { sessionID: "session-1", status: { type: "busy" } })
     expect(h.ghost).toBeUndefined()
@@ -668,7 +735,7 @@ test("Desktop ignores duplicate completion scheduling while a prediction is in f
   }
 })
 
-test("Desktop keeps suggestions per session and generates for background completions", async () => {
+test("Desktop discards suggestions on route change and ignores background completions", async () => {
   const h = harness({ idleDelayMs: 0 })
   const first = h.session
   const second: Session = {
@@ -698,7 +765,7 @@ test("Desktop keeps suggestions per session and generates for background complet
     h.route(second)
     expect(h.ghost).toBeUndefined()
     h.route(first)
-    expect(h.ghost).toBe("run the tests")
+    expect(h.ghost).toBeUndefined()
     expect(h.rpcCalls).toHaveLength(1)
 
     h.serverEvents.fire({
@@ -707,14 +774,17 @@ test("Desktop keeps suggestions per session and generates for background complet
       data: { sessionID: "session-2" },
     })
     await tick(20)
-    expect(h.rpcCalls).toHaveLength(2)
-    expect(h.ghost).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
 
-    h.route(second)
-    expect(h.ghost).toBe("run the tests")
-    h.route(first)
-    expect(h.ghost).toBe("run the tests")
+    h.serverEvents.fire({
+      type: "session.execution.succeeded",
+      serverId: "local",
+      data: { sessionID: "session-1" },
+    })
+    await tick(20)
     expect(h.rpcCalls).toHaveLength(2)
+    expect(h.ghost).toBe("run the tests")
   } finally {
     h.controller.dispose()
   }
@@ -839,6 +909,304 @@ test("Desktop reloads plugin options after config.updated", async () => {
     expect(h.commands.filter((command) => command.bind).map((command) => command.bind).sort()).toEqual(["ctrl+enter", "right", "tab"])
     expect(h.ghost).toBe("run the tests")
   } finally {
+    h.controller.dispose()
+  }
+})
+
+
+test("Desktop fails closed when disabledPaths cannot be resolved", async () => {
+  const h = harness({ disabledPaths: ["~/secret"], idleDelayMs: 0 }, { resolvePathsFail: true })
+  try {
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(0)
+    expect(h.ghost).toBeUndefined()
+    expect(h.toasts.some((toast) => toast.description.includes("disabledPaths"))).toBe(true)
+    await h.suggest!.run("doctor")
+    expect(h.alerts.at(-1)?.body).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop ignores stale resolvePaths responses after options reload", async () => {
+  const stale = deferred<void>()
+  const fresh = deferred<void>()
+  const h = harness(
+    { disabledPaths: ["/other"], idleDelayMs: 0 },
+    {
+      resolvePathsGates: [stale, fresh],
+      resolvePathsResults: [
+        { paths: ["/other"], directory: "/project", disabled: false },
+        { paths: ["/project"], directory: "/project", disabled: true },
+      ],
+    },
+  )
+  try {
+    await tick(1)
+    h.setServerOptions({ model: "stub/small", idleDelayMs: 0, acceptKeys: ["tab", "right"], maxChars: 200, disabledPaths: ["/project"] })
+    h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
+    await tick(120)
+    fresh.resolve()
+    await tick(20)
+    stale.resolve()
+    await tick(20)
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(0)
+    expect(h.ghost).toBeUndefined()
+  } finally {
+    stale.resolve()
+    fresh.resolve()
+    h.controller.dispose()
+  }
+})
+
+test("Desktop surfaces HTTP failures for messages, agents, and models", async () => {
+  for (const kind of ["message", "agent", "model"] as const) {
+    const h = harness({ idleDelayMs: 0, ...(kind === "message" ? {} : { model: undefined }) }, { httpError: kind })
+    try {
+      h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+      await tick(30)
+      expect(h.rpcCalls).toHaveLength(0)
+      expect(h.ghost).toBeUndefined()
+      expect(h.toasts.length).toBeGreaterThan(0)
+      await h.suggest!.run("log")
+      expect(h.alerts.at(-1)?.body).toContain("boom")
+    } finally {
+      h.controller.dispose()
+    }
+  }
+})
+
+test("Desktop keeps pending generation while typing and shows it when cleared", async () => {
+  const h = harness({ idleDelayMs: 30 })
+  try {
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(5)
+    h.text = "typing before debounce"
+    await tick(60)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+    h.text = ""
+    expect(h.ghost).toBe("run the tests")
+    expect(h.rpcCalls).toHaveLength(1)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop retries failed ghost display and blocks accepting an invisible ghost", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  try {
+    h.setFailGhost(true)
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+    expect(enabled(h.commands[0])).toBe(false)
+    expect(h.toasts.some((toast) => toast.description.includes("display failed"))).toBe(true)
+    h.setFailGhost(false)
+    h.text = ""
+    expect(h.ghost).toBe("run the tests")
+    expect(enabled(h.commands[0])).toBe(true)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop resets the generation warning after options reload", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  try {
+    h.setRpcGenerateFail(true)
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    const warnings = () => h.toasts.filter((toast) => toast.description.includes("Suggestions unavailable")).length
+    expect(warnings()).toBe(1)
+    h.setServerOptions({ model: "other/model", idleDelayMs: 0, acceptKeys: ["tab", "right"], maxChars: 200 })
+    h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
+    await tick(150)
+    expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "other", id: "model" })
+    expect(warnings()).toBe(2)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop doctor stops when the routed session location becomes disabled", async () => {
+  const h = harness({ disabledPaths: ["/private-project"], idleDelayMs: 0 })
+  const gate = deferred<void>()
+  h.setRpcGate(gate)
+  try {
+    const check = h.suggest!.run("doctor")
+    for (let index = 0; index < 20 && h.rpcCalls.length === 0; index++) await tick(5)
+    expect(h.rpcCalls).toHaveLength(1)
+    h.updateSession({ directory: "/private-project/sub" })
+    await tick(20)
+    gate.resolve()
+    await check
+    expect(h.alerts.at(-1)?.body).toBe("Suggestions are disabled for this directory.")
+  } finally {
+    gate.resolve()
+    h.controller.dispose()
+  }
+})
+
+test("Desktop schedules a succeeded event that arrives while status is still busy", async () => {
+  const h = harness({ idleDelayMs: 20 })
+  try {
+    h.updateSession({ status: "busy" })
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(5)
+    h.updateSession({ status: "idle" })
+    await tick(50)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop options reloads target the routed session server and ignore other servers", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const other: Session = {
+    id: "session-2",
+    serverId: "other",
+    directory: "/remote-project",
+    title: "Remote",
+    cost: 0,
+    busy: false,
+    version: 1,
+    messagesVersion: 1,
+    status: "idle",
+    providerId: "stub",
+    modelId: "small",
+  }
+  h.addSession(other)
+  try {
+    await tick(20)
+    h.route(other)
+    await tick(50)
+    const optionsCalls = () => h.rpcOptions.filter((entry) => (entry as { method?: string }).method === "options")
+    expect(optionsCalls().at(-1)).toMatchObject({ method: "options", options: { server: "other", directory: "/remote-project" } })
+    const before = optionsCalls().length
+    h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
+    await tick(150)
+    expect(optionsCalls()).toHaveLength(before)
+    h.serverEvents.fire({ type: "config.updated", serverId: "other", data: {} })
+    await tick(150)
+    expect(optionsCalls().length).toBeGreaterThan(before)
+    expect(optionsCalls().at(-1)).toMatchObject({ method: "options", options: { server: "other", directory: "/remote-project" } })
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop doctor stops when the routed session directory changes", async () => {
+  const h = harness({ disabledPaths: ["/secret"], idleDelayMs: 0 })
+  const gate = deferred<void>()
+  h.setRpcGate(gate)
+  try {
+    const check = h.suggest!.run("doctor")
+    for (let index = 0; index < 20 && h.rpcCalls.length === 0; index++) await tick(5)
+    expect(h.rpcCalls).toHaveLength(1)
+    h.updateSession({ directory: "/allowed-other" })
+    await tick(20)
+    gate.resolve()
+    await check
+    expect(h.alerts.at(-1)?.body).toContain("Session changed during the model check.")
+  } finally {
+    gate.resolve()
+    h.controller.dispose()
+  }
+})
+
+test("Desktop retains a busy completion until status becomes idle after the debounce", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  try {
+    h.updateSession({ status: "busy" })
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(0)
+    h.updateSession({ status: "idle" })
+    await tick(40)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop refreshes options for the routed server on session switch", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const other: Session = {
+    id: "session-2",
+    serverId: "other",
+    directory: "/remote-project",
+    title: "Remote",
+    cost: 0,
+    busy: false,
+    version: 1,
+    messagesVersion: 1,
+    status: "idle",
+    providerId: "stub",
+    modelId: "small",
+  }
+  h.addSession(other)
+  try {
+    await tick(20)
+    h.route(other)
+    await tick(50)
+    const optionCall = h.rpcOptions.filter((entry) => (entry as { method?: string }).method === "options").at(-1)
+    expect(optionCall).toMatchObject({ method: "options", options: { server: "other", directory: "/remote-project" } })
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop ignores stale options responses after a route switch", async () => {
+  const stale = deferred<void>()
+  const fresh = deferred<void>()
+  const h = harness(
+    { idleDelayMs: 0 },
+    {
+      optionsGates: [stale, fresh],
+      serverOptionsByServer: {
+        other: { model: "other/model", idleDelayMs: 0, acceptKeys: ["tab", "right"], maxChars: 200 },
+      },
+    },
+  )
+  const other: Session = {
+    id: "session-2",
+    serverId: "other",
+    directory: "/remote-project",
+    title: "Remote",
+    cost: 0,
+    busy: false,
+    version: 1,
+    messagesVersion: 1,
+    status: "idle",
+    providerId: "stub",
+    modelId: "small",
+  }
+  h.addSession(other)
+  try {
+    await tick(20)
+    h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
+    await tick(120)
+    h.route(other)
+    await tick(20)
+    fresh.resolve()
+    await tick(30)
+    stale.resolve()
+    await tick(30)
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "other", data: { sessionID: "session-2" } })
+    await tick(40)
+    expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "other", id: "model" })
+    expect(h.ghost).toBe("run the tests")
+  } finally {
+    stale.resolve()
+    fresh.resolve()
     h.controller.dispose()
   }
 })

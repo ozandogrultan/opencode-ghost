@@ -3,10 +3,11 @@ import { Rpc } from "@opencode/plugin"
 export type GhostGenerateInput = {
   prompt: string
   model: { providerID: string; id: string; variant?: string }
+  directory: string
 }
 
-export type GhostResolvePathsInput = { paths: string[] }
-export type GhostResolvePathsOutput = { paths: string[]; invalid: string[] }
+export type GhostResolvePathsInput = { paths: string[]; directory?: string }
+export type GhostResolvePathsOutput = { paths: string[]; invalid: string[]; directory?: string; disabled?: boolean }
 export type GhostOptionsOutput = { options: Record<string, unknown> }
 
 export const GhostGenerateInputSchema = {
@@ -23,8 +24,9 @@ export const GhostGenerateInputSchema = {
       required: ["providerID", "id"],
       additionalProperties: false,
     },
+    directory: { type: "string" },
   },
-  required: ["prompt", "model"],
+  required: ["prompt", "model", "directory"],
   additionalProperties: false,
 } as const
 
@@ -43,7 +45,10 @@ export const GhostRpc = Rpc.define({
     resolvePaths: {
       input: {
         type: "object",
-        properties: { paths: { type: "array", items: { type: "string" } } },
+        properties: {
+          paths: { type: "array", items: { type: "string" } },
+          directory: { type: "string" },
+        },
         required: ["paths"],
         additionalProperties: false,
       },
@@ -52,6 +57,8 @@ export const GhostRpc = Rpc.define({
         properties: {
           paths: { type: "array", items: { type: "string" } },
           invalid: { type: "array", items: { type: "string" } },
+          directory: { type: "string" },
+          disabled: { type: "boolean" },
         },
         required: ["paths", "invalid"],
         additionalProperties: false,
@@ -78,14 +85,17 @@ export const GhostRpc = Rpc.define({
 
 export function isGhostResolvePathsInput(value: unknown): value is GhostResolvePathsInput {
   if (!value || typeof value !== "object") return false
-  const paths = (value as Record<string, unknown>).paths
-  return Array.isArray(paths) && paths.every((path) => typeof path === "string")
+  const input = value as Record<string, unknown>
+  const paths = input.paths
+  return Array.isArray(paths) && paths.every((path) => typeof path === "string") &&
+    (input.directory === undefined || typeof input.directory === "string")
 }
 
 export function isGhostGenerateInput(value: unknown): value is GhostGenerateInput {
   if (!value || typeof value !== "object") return false
   const input = value as Record<string, unknown>
   if (typeof input.prompt !== "string") return false
+  if (typeof input.directory !== "string") return false
   const model = input.model
   if (!model || typeof model !== "object") return false
   const modelRecord = model as Record<string, unknown>

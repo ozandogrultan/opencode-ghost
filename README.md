@@ -27,7 +27,8 @@ shown as a dimmed inline ghost in the empty composer with
 </p>
 
 **Install:** add `"opencode-ghost"` to `plugins` in `~/.config/opencode/cli.json`
-and restart opencode ([details](#install)).
+(for Desktop also register it in `~/.config/opencode/opencode.json`) and restart
+opencode ([details](#install)).
 
 ## What it does
 
@@ -39,10 +40,12 @@ and restart opencode ([details](#install)).
   including when unfocused. With the composer focused, `Tab` or `→` inserts it
   as editable text; Enter does not accept
   or submit the ghost. Acceptance never replaces a draft or touches the clipboard.
-- **Hides as you type.** Typing and pasting abort pending generation and hide the
-  preview. Emptying the composer restores the same suggestion without another
-  API call, including after accepting it, deleting the accepted text, or undoing
-  in the composer; focus changes also reuse it. Navigation keys leave it intact.
+- **Hides as you type.** Typing and pasting hide the preview while pending
+  generation continues in the background. Emptying the composer shows the
+  finished suggestion without another API call, including after accepting it,
+  deleting the accepted text, or undoing in the composer; focus changes also
+  reuse it. Navigation keys leave it intact. A new execution, session switch,
+  disabling or unload cancels pending work.
 - **`/suggest` controls it.** Toggle suggestions, set a runtime model override,
   run a minimal model check, reset retry state, or inspect live state and
   diagnostics; settings persist via the plugin's storage.
@@ -60,7 +63,7 @@ Install both: each activates only in its own domain, with no key conflicts.
 
 ## Requirements
 
-- [opencode](https://opencode.ai) v2 TUI/Desktop v2.6.7+.
+- [opencode](https://opencode.ai) v2 TUI/Desktop v2.6.5+ (verified with 2.6.7).
 - A provider/model and authentication method that support OpenCode's stateless
   `generate.text` endpoint. Set `model` explicitly if no default small model is available.
 
@@ -68,7 +71,8 @@ Install both: each activates only in its own domain, with no key conflicts.
 
 ### From npm (recommended)
 
-Add the package to your `cli.json` (normally `~/.config/opencode/cli.json`):
+Add the package to your `cli.json` (normally `~/.config/opencode/cli.json`)
+and, to use Desktop, also to `opencode.json` in the same directory:
 
 ```jsonc
 {
@@ -77,10 +81,17 @@ Add the package to your `cli.json` (normally `~/.config/opencode/cli.json`):
 }
 ```
 
+```jsonc
+{
+  "plugins": ["opencode-ghost"]
+}
+```
+
 Then **restart opencode**; it installs the package on startup. Pin a version
 with `"opencode-ghost@<version>"`, or change the version and restart to update.
 Pass options with the object form shown under [Manually](#manually), using
-`"package": "opencode-ghost"`.
+`"package": "opencode-ghost"`. Put options in both files when using both
+clients (`./install.sh` copies the merged options into both).
 
 ### From this repo
 
@@ -90,15 +101,17 @@ cd opencode-ghost
 ./install.sh
 ```
 
-Then **restart opencode** to load the installed copy. `install.sh`
-copies the plugin into `<config>/plugins/opencode-ghost/` and registers it in
-`<config>/cli.json`, migrating an existing v1 `tui.json` or `tui.jsonc` registration (and its
-options) if one is found.
+Then **restart opencode** to load the installed copy. `install.sh` requires
+Node and Bun: it builds the Desktop bundle and copies the package layout into
+`<config>/plugins/opencode-ghost/` (`package.json`, `src/`, `gui/plugin.toml`,
+`gui/index.js`). It registers the directory in both `<config>/cli.json` and
+`<config>/opencode.json` (so Desktop sees it too), migrating an existing v1
+`tui.json` or `tui.jsonc` registration (and its options) if one is found.
 Removed options (`apiKey`, `endpoint`, `internalSessionMarkerDir`, `argHints`)
 are stripped from Ghost registrations. Other configuration is preserved.
 The installer accepts JSON objects only; JSONC or invalid configuration is
 left intact along with the installed sources and requires manual registration
-using the snippet below. An unrelated, unparseable legacy TUI config is skipped.
+using the snippets below. An unrelated, unparseable legacy TUI config is skipped.
 Node is required for the installer; automatic config discovery also requires
 `opencode` on `PATH`.
 
@@ -136,14 +149,35 @@ Pass options with the object form:
 }
 ```
 
-Restart opencode after changing `cli.json`.
+For Desktop, use the package root (for a local checkout, `/absolute/path/to/opencode-ghost`; for an installed copy, `/absolute/path/to/config/plugins/opencode-ghost`) in `opencode.json`:
 
-Register a directory containing `tui.tsx`, not the file itself. For an installed
-copy, use `/absolute/path/to/config/plugins/opencode-ghost`.
+```json
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/config/plugins/opencode-ghost",
+      "options": { "model": "openai/gpt-6-luna-fast" }
+    }
+  ]
+}
+```
+
+Restart opencode after changing `cli.json` or `opencode.json`.
+
+Register a directory or package root, not a plugin file. For TUI, either the
+repo's `src` directory (which contains `tui.tsx`) or an installed package root
+(`/absolute/path/to/config/plugins/opencode-ghost`) works; the package resolves
+`src/tui.tsx` through its `package.json` exports. Desktop needs the package root
+registered in `opencode.json` so its GUI manifest resolves.
 
 ### OpenCode Desktop (experimental)
 
-The same package contains TUI and Desktop plugin.
+The same package contains TUI and Desktop plugin. Desktop reads plugins from
+`opencode.json`, so register the package there too (not only `cli.json`). For a
+local checkout, register the repository/package root (for example
+`file:///path/to/opencode-ghost` or `./plugins/opencode-ghost`), not its `src`
+directory; run `bun run build:gui` first so `gui/index.js` exists. `./install.sh`
+handles the package layout and both config files.
 
 On first load OpenCode Desktop asks you to allow the `Ghost` plugin
 (`server-rpc` capability).
@@ -151,6 +185,8 @@ On first load OpenCode Desktop asks you to allow the `Ghost` plugin
 Desktop and the TUI share features and options.
 
 The Desktop plugin is experimental and targets GUI plugin contract 1.22.
+Desktop option reloads read `opencode.json`; TUI options come from its startup
+registration and are not reloaded from the server.
 
 ## Options
 
@@ -165,6 +201,12 @@ The Desktop plugin is experimental and targets GUI plugin contract 1.22.
 | `idleDelayMs`    | `number`   | `500`               | Debounce after a turn finishes before generating.               |
 | `recentMessages` | `number`   | `10`                | How many recent messages feed the suggestion prompt. The newest message and your last three are kept first. |
 | `system`         | `string`   | built-in            | Override the system prompt sent to the suggestion model. The transcript may include a `Tool activity:` line. |
+
+Invalid or excessively large numeric values fall back to defaults (`maxChars`
+<= 10000, `recentMessages` <= 1000, `idleDelayMs` <= 2147483647). At most 256
+`disabledPaths` entries are accepted; the TUI ignores extra entries with a
+warning, while the Desktop path-resolution RPC rejects raw lists longer than
+256 entries and fails closed so suggestions stay disabled.
 
 `maxChars` is included as a soft character budget in every generation prompt,
 including custom `system` prompts. OpenCode's experimental `generate.text` API
@@ -270,20 +312,26 @@ Use `disabledPaths` to stop all requests in sensitive directories:
 descendants skip generation, accepted suggestions and `/suggest doctor`;
 sibling paths with the same prefix are unaffected. Paths are canonicalized
 through symlinks, compared case-insensitively on macOS and Windows, and an
-unresolved session location fails closed while the list is non-empty. Relative
-entries resolve from OpenCode's working directory when the plugin loads, so
-prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
+unresolved session location fails closed while the list is non-empty. Desktop
+resolves the canonical paths and the routed session directory through the
+server, fails closed while unresolved or after a resolution error, and the
+server `ghost.generate` RPC rejects disabled directories even if the client is
+bypassed. Relative entries resolve from OpenCode's working directory when the
+plugin loads, so prefer absolute paths or `~/...`. Invalid entries are reported
+with a warning.
 
 ## How it works
 
-- Listens for `session.execution.succeeded`, debounces, and builds a short
-  transcript from the session's recent messages. It adds the names of tools used since
+- Listens for `session.execution.succeeded` (plus explicit compaction/revert
+  recovery events; not failed, interrupted, idle or duplicate status events),
+  debounces, and builds a short transcript from the visible session's recent
+  messages. It adds the names of tools used since
   your last message and whether each one's latest call failed, never their input or output.
   Shell commands run inside Code Mode usually show only that they ran, because OpenCode
   does not record their exit code there; so does a command that exits 1 without output,
   like `grep` finding nothing.
 - Generates the suggestion statelessly through OpenCode's `generate.text` API —
-  no session is created, and the call is cancelled if a newer turn finishes,
+  no session is created, and the call is cancelled if a new execution starts,
   the session is left, suggestions are disabled, or the plugin unloads.
 - A zero-size prompt-footer marker identifies the normal composer through the
   public renderer tree. The textarea's public placeholder setter displays the
@@ -292,12 +340,16 @@ prefer absolute paths or `~/...`. Invalid entries are reported with a warning.
   ownership. Host hint/color updates are retained while the ghost is visible;
   dismissal restores only values still owned by Ghost, including rich hints.
 - Accepting uses the composer editor's `insertText` directly, without submitting.
-- Typing, pasting, undo/redo, leaving the session, a new execution, disabling and unloading cancel
-  pending generation. Duplicate completion events do not generate again.
+- Typing and pasting only hide the preview; pending generation finishes and
+  appears when the composer is empty. Leaving the session, a new execution,
+  disabling, model changes and unloading cancel pending generation. Only the
+  visible session generates, after a completed turn. Duplicate completion
+  events do not generate again; background and subagent sessions do not call
+  the model.
 - Retains only one suggestion, bounded by `maxChars`, for the visible session.
   Accepting inserts it without discarding it, so emptying the composer (by
   deleting or undoing the accepted text) shows the same ghost again. A new turn,
-  session changes, disabling, model changes and unloading discard it.
+  session change, disabling, model change and unload discard it.
 
 ## Debugging
 
@@ -306,8 +358,8 @@ Ghost records generation outcomes in a bounded in-memory history (the last
 model with its variant, total latency, message-sync/model-resolution/generation
 stage timings, suggestion length and error detail. Latency excludes the debounce;
 only reached stages are recorded, including failures and cancellations. `/suggest log`
-shows it in a dialog at any time; `aborted` covers attempts cancelled by typing,
-a newer turn, leaving the session, disabling or unload, so a missing suggestion can
+shows it in a dialog at any time; `aborted` covers attempts cancelled by a newer
+turn, leaving the session, disabling or unload, so a missing suggestion can
 be traced to an empty or `NONE` reply, an overlong reply, an echo filter, or a provider
 error. Cancelled debounces and runs skipped for lack of conversation text or an
 ineligible session have no generation entry. `/suggest debug`
@@ -399,8 +451,9 @@ bun run lint:sh
 bash scripts/changelog.sh check
 ```
 
-The TUI plugin can be run without build step. The Desktop window plugin must be bundled:
-`bun run build:gui` writes generated `gui/index.js`. Install, test and package steps rebuild it.
+The TUI plugin can be run without build step. The Desktop window plugin must be
+bundled: `bun run build:gui` writes generated `gui/index.js`. Install, test and
+package steps rebuild it; `install.sh` requires Bun for that build.
 
 ## More OpenCode plugins
 

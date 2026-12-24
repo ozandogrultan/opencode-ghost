@@ -33,6 +33,7 @@
   "files": [
     "src",
     "gui",
+    "!gui/controller.test.ts",
     "CHANGELOG.md",
     "LICENSE",
     "README.md"
@@ -42,7 +43,7 @@
   },
   "packageManager": "bun@1.5.0",
   "engines": {
-    "opencode": ">=2.4.0"
+    "opencode": ">=2.6.5"
   },
   "scripts": {
     "prepare": "husky && bun run build:gui",
@@ -62,7 +63,7 @@
     "@opentui/solid": "^0.9.7"
   },
   "peerDependencies": {
-    "@opencode/plugin": ">=2.4.0",
+    "@opencode/plugin": ">=2.6.5",
     "solid-js": "*"
   },
   "devDependencies": {

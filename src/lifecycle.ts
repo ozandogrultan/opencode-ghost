@@ -1,57 +1,3 @@
-export function createLifecycle(
-  delay: number,
-  allowed: (sessionID: string) => boolean,
-  generate: (sessionID: string, signal: AbortSignal) => Promise<void>,
-  clear: () => void,
-  observed: (sessionID: string) => boolean = allowed,
-  onError?: (error: unknown, sessionID: string) => void,
-) {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let controller: AbortController | undefined
-  let disposed = false
-  let warned = false
-  const completed = new Set<string>()
-  const interrupt = () => {
-    clearTimeout(timer)
-    timer = undefined
-    controller?.abort()
-    controller = undefined
-  }
-  const cancel = () => { interrupt(); clear() }
-  const run = async (sessionID: string) => {
-    cancel()
-    if (disposed || !allowed(sessionID)) return
-    const current = new AbortController()
-    controller = current
-    try {
-      await generate(sessionID, current.signal)
-    } catch (error) {
-      onError?.(error, sessionID)
-    } finally {
-      if (controller === current) controller = undefined
-    }
-  }
-  return {
-    interrupt,
-    cancel,
-    run,
-    succeeded(id: string, sessionID: string) {
-      if (disposed || !observed(sessionID) || completed.has(id)) return
-      completed.add(id)
-      if (completed.size > COMPLETION_HISTORY_LIMIT) completed.delete(completed.values().next().value!)
-      cancel()
-      timer = setTimeout(() => { timer = undefined; void run(sessionID) }, delay)
-    },
-    active: () => timer !== undefined || controller !== undefined,
-    resetWarning() { warned = false },
-    warn(show: () => void) {
-      if (disposed || warned) return
-      warned = true
-      show()
-    },
-    dispose() { disposed = true; cancel() },
-  }
-}
 export const COMPLETION_HISTORY_LIMIT = 1024
 
 export function createSessionLifecycle(
@@ -69,8 +15,13 @@ export function createSessionLifecycle(
   let disposed = false
   let warned = false
 
-  const stateFor = (sessionID: string) => {
+  const remember = (sessionID: string) => {
+    seen.delete(sessionID)
     seen.add(sessionID)
+    if (seen.size > COMPLETION_HISTORY_LIMIT) seen.delete(seen.values().next().value!)
+  }
+  const stateFor = (sessionID: string) => {
+    remember(sessionID)
     let state = runs.get(sessionID)
     if (!state) {
       state = {}
@@ -87,15 +38,17 @@ export function createSessionLifecycle(
       state.timer = undefined
       state.controller?.abort()
       state.controller = undefined
+      runs.delete(id)
     }
   }
   const cancel = (sessionID?: string) => {
     const targets = sessionID === undefined ? [...seen] : [sessionID]
     interrupt(sessionID)
     for (const id of targets) clear(id)
+    if (sessionID === undefined) seen.clear()
   }
   const run = async (sessionID: string) => {
-    cancel(sessionID)
+    interrupt(sessionID)
     if (disposed || !allowed(sessionID)) return
     const state = stateFor(sessionID)
     const current = new AbortController()
@@ -105,11 +58,13 @@ export function createSessionLifecycle(
     } catch (error) {
       onError?.(error, sessionID)
     } finally {
-      if (state.controller === current) state.controller = undefined
+      if (state.controller === current) {
+        state.controller = undefined
+        if (state.timer === undefined && runs.get(sessionID) === state) runs.delete(sessionID)
+      }
     }
   }
   return {
-    interrupt,
     cancel,
     cancelAll() { cancel() },
     run,
@@ -118,7 +73,7 @@ export function createSessionLifecycle(
       if (disposed || !observed(sessionID) || completed.has(key)) return
       completed.add(key)
       if (completed.size > COMPLETION_HISTORY_LIMIT) completed.delete(completed.values().next().value!)
-      cancel(sessionID)
+      interrupt(sessionID)
       const state = stateFor(sessionID)
       state.timer = setTimeout(() => {
         state.timer = undefined
@@ -128,6 +83,7 @@ export function createSessionLifecycle(
     forget(sessionID: string) {
       interrupt(sessionID)
       runs.delete(sessionID)
+      seen.delete(sessionID)
       const prefix = `${sessionID}\n`
       for (const key of [...completed]) if (key.startsWith(prefix)) completed.delete(key)
     },
@@ -148,6 +104,8 @@ export function createSessionLifecycle(
     dispose() {
       disposed = true
       cancel()
+      runs.clear()
+      seen.clear()
       completed.clear()
     },
   }

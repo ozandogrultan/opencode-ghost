@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { InternalKeyHandler, RGBA, ScrollBoxRenderable, TextRenderable, type TextareaRenderable } from "@opentui/core"
+import { InternalKeyHandler, KeyEvent, RGBA, ScrollBoxRenderable, TextRenderable, type TextareaRenderable } from "@opentui/core"
 import { testRender, type JSX } from "@opentui/solid"
 import { createEffect, createRoot, createSignal } from "solid-js"
 import { createStore, produce } from "solid-js/store"
@@ -56,6 +56,7 @@ function makeContext(width: number, height: number) {
     ["session-a", { status: "idle", messages: [{ type: "user", text: "please add a test" }], location }],
     ["session-b", { status: "idle", messages: [{ type: "user", text: "please add a test" }], location }],
   ])
+  const seenTurnEvents = new Set<string>()
   let frameCallback: ((delta: number) => Promise<void>) | undefined
   let frameCallbackRemoved = false
   const slotClaims: unknown[] = []
@@ -130,6 +131,17 @@ function makeContext(width: number, height: number) {
     context: context as unknown as Context,
     setRoute: setRouteSignal,
     emit: (type: string, event: unknown) => { for (const handler of [...(listeners.get(type) ?? [])]) handler(event) },
+    emitTurn: (type: string, event: unknown) => {
+      const sessionID = (event as { data?: { sessionID?: string } } | undefined)?.data?.sessionID
+      const id = (event as { id?: unknown } | undefined)?.id
+      const key = `${sessionID ?? ""}\n${String(id)}`
+      if (sessionID && !seenTurnEvents.has(key)) {
+        seenTurnEvents.add(key)
+        const session = sessions.get(sessionID)
+        if (session) session.messages = [...session.messages, { type: "user", text: `turn ${String(id)}` }]
+      }
+      for (const handler of [...(listeners.get(type) ?? [])]) handler(event)
+    },
     lastAlert: () => alerts.at(-1),
     dispatchSuggest: async (input?: string) => {
       await commands.get("ghost.suggest")!.run(input)
@@ -189,7 +201,7 @@ test("invalid fallbackModels are reported without preventing suggestions", async
   const harness = boot(100, 40, plugin, { fallbackModels: ["bad", "stub/suggest", "backup/fast"] })
   try {
     expect(harness.toasts.map((toast) => toast.message)).toEqual(["Invalid fallbackModels ignored: bad"])
-    harness.emit("session.execution.succeeded", { id: "invalid-fallback", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "invalid-fallback", data: { sessionID: "session-a" } })
     await tick(40)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("ok stub/suggest")
@@ -209,7 +221,7 @@ test("quota failure switches providers quietly, logs the switch and skips the pr
       return { text: "run the new test suite" }
     }
     for (const id of ["quota-1", "quota-2"]) {
-      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
       await tick(40)
     }
     expect(calls).toEqual(["stub/suggest", "backup/fast", "backup/fast"])
@@ -235,7 +247,7 @@ test("/suggest reset clears cooldowns so the primary is tried again", async () =
       if (model.providerID === "stub" && quota) throw { status: 429, error: { code: "insufficient_quota" } }
       return { text: "run the new test suite" }
     }
-    harness.emit("session.execution.succeeded", { id: "reset-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "reset-1", data: { sessionID: "session-a" } })
     await tick(40)
     expect(calls).toEqual(["stub/suggest", "backup/fast"])
     await harness.dispatchSuggest("log")
@@ -243,7 +255,7 @@ test("/suggest reset clears cooldowns so the primary is tried again", async () =
     await harness.dispatchSuggest("reset")
     expect(harness.toasts.at(-1)?.message).toBe("Suggestion retry state reset")
     quota = false
-    harness.emit("session.execution.succeeded", { id: "reset-2", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "reset-2", data: { sessionID: "session-a" } })
     await tick(40)
     expect(calls).toEqual(["stub/suggest", "backup/fast", "stub/suggest"])
   } finally {
@@ -297,7 +309,7 @@ test("disabledPaths block suggestions for that directory", async () => {
       calls++
       return { text: "should not run" }
     }
-    harness.emit("session.execution.succeeded", { id: "disabled-path-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "disabled-path-1", data: { sessionID: "session-a" } })
     await tick(40)
     expect(calls).toBe(0)
     await harness.dispatchSuggest("log")
@@ -316,7 +328,7 @@ test("disabledPaths use the session location, allow siblings and block doctor/ac
       return { text: "run the new test suite" }
     }
     harness.sessions.get("session-a")!.location = { directory: "/project/secret-copy" }
-    harness.emit("session.execution.succeeded", { id: "sibling-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "sibling-1", data: { sessionID: "session-a" } })
     await tick(40)
     expect(calls).toBe(1)
     harness.sessions.get("session-a")!.location = { directory: "/project/secret/sub" }
@@ -339,7 +351,7 @@ test("disabledPaths fail closed when the session location is unknown", async () 
       return { text: "should not run" }
     }
     harness.sessions.get("session-a")!.location = undefined
-    harness.emit("session.execution.succeeded", { id: "unknown-location-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "unknown-location-1", data: { sessionID: "session-a" } })
     await tick(40)
     expect(calls).toBe(0)
     await harness.dispatchSuggest("doctor")
@@ -352,7 +364,7 @@ test("disabledPaths fail closed when the session location is unknown", async () 
 test("frame synchronization errors are recorded instead of becoming unhandled", async () => {
   const harness = boot(100, 40)
   try {
-    harness.emit("session.execution.succeeded", { id: "frame-error-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "frame-error-1", data: { sessionID: "session-a" } })
     await tick(40)
     const router = harness.context.ui.router as unknown as { current: () => Route }
     const original = router.current
@@ -405,7 +417,7 @@ test("no default uses the configured backup; exhaustion emits one warning", asyn
       throw { _tag: "ProviderRequestError", reason: "authentication" }
     }
     for (const id of ["missing-1", "missing-2"]) {
-      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
       await tick(40)
     }
     expect(calls).toBe(1)
@@ -434,7 +446,7 @@ test("the same turn recovers when every model is briefly not found during startu
   const harness = boot(100, 40, createGhostPlugin([1, 1]), startupModels)
   try {
     providersStarting(harness, 4)
-    harness.emit("session.execution.succeeded", { id: "startup-same", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "startup-same", data: { sessionID: "session-a" } })
     await tick(80)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
@@ -447,28 +459,28 @@ test("the next turn is not silenced after every model was not found during start
   const harness = boot(100, 40, createGhostPlugin([]), startupModels)
   try {
     const calls = providersStarting(harness, 4)
-    harness.emit("session.execution.succeeded", { id: "startup-first", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "startup-first", data: { sessionID: "session-a" } })
     await tick(80)
     expect(calls).toEqual(["stub/suggest", "backup/one", "backup/two", "backup/three"])
-    harness.emit("session.execution.succeeded", { id: "startup-next", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "startup-next", data: { sessionID: "session-a" } })
     await tick(80)
     expect(calls.slice(4)).toEqual(["stub/suggest"])
   } finally {
     harness.unload()
   }
 })
-test("a retry pause stops when the session is disabled but continues in the background after a route switch", async () => {
-  for (const [change, expected] of [["disabled", 4], ["route", 5]] as const) {
+test("a retry pause stops when the session is disabled or the route changes", async () => {
+  for (const change of ["disabled", "route"] as const) {
     const harness = boot(100, 40, createGhostPlugin([60]), { ...startupModels, disabledPaths: ["/private-project"] })
     try {
       const calls = providersStarting(harness, 4)
-      harness.emit("session.execution.succeeded", { id: `pause-${change}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `pause-${change}`, data: { sessionID: "session-a" } })
       await tick(35)
       expect(calls).toHaveLength(4)
       if (change === "disabled") harness.sessions.get("session-a")!.location = { directory: "/private-project" }
       else harness.setRoute({ type: "session", sessionID: "session-b" })
       await tick(100)
-      expect(calls).toHaveLength(expected)
+      expect(calls).toHaveLength(4)
     } finally {
       harness.unload()
     }
@@ -484,7 +496,7 @@ test("a stalled primary lookup uses the configured model as written", async () =
         requests.push((args[0] as { model: unknown }).model)
         return { text: "run the new test suite" }
       }
-      harness.emit("session.execution.succeeded", { id: `stalled-${spec}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `stalled-${spec}`, data: { sessionID: "session-a" } })
       await tick(80)
       expect(requests).toEqual([{ providerID: "stub", id: "suggest", ...(variant ? { variant } : {}) }])
       await harness.dispatchSuggest("log")
@@ -506,7 +518,7 @@ test("a stalled default-model lookup moves to the backup, or reports the timeout
         calls.push((args[0] as { model: { providerID: string } }).model.providerID)
         return { text: "run the new test suite" }
       }
-      harness.emit("session.execution.succeeded", { id: `stalled-default-${fallbackModels.length}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `stalled-default-${fallbackModels.length}`, data: { sessionID: "session-a" } })
       await tick(80)
       expect(calls).toEqual(fallbackModels.length ? ["backup"] : [])
       expect(harness.toasts).toHaveLength(fallbackModels.length ? 0 : 1)
@@ -520,7 +532,7 @@ test("a stalled default-model lookup moves to the backup, or reports the timeout
 test("a succeeded turn produces a suggestion via the stubbed generation client", async () => {
   const harness = boot()
   try {
-    harness.emit("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
     await tick(40)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
@@ -537,7 +549,7 @@ test("aborting during sync, model resolution or generation logs cancellation and
       if (stage === "sync" || stage === "sync-error") harness.messages.sync = async () => { await gate.promise; if (stage === "sync-error") throw new Error("cancelled sync") }
       else if (stage === "resolution" || stage === "resolution-error") harness.clientState.modelList = async () => { await gate.promise; if (stage === "resolution-error") throw new Error("cancelled resolution"); return { data: [stubModel] } }
       else harness.clientState.generateText = async () => { await gate.promise; return { text: "run the new test suite" } }
-      harness.emit("session.execution.succeeded", { id: `evt-${stage}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `evt-${stage}`, data: { sessionID: "session-a" } })
       await tick(30)
       harness.emit("session.execution.started", { data: { sessionID: "session-a" } })
       gate.resolve()
@@ -555,13 +567,13 @@ test("aborting during sync, model resolution or generation logs cancellation and
   }
 })
 
-test("execution start cancels a pending generation for the current session but not for another session", async () => {
+test("execution start cancels a pending generation only for the current session", async () => {
   for (const [startedSessionID, expectSuggestion] of [["session-a", false], ["session-b", true]] as const) {
     const harness = boot()
     try {
       const gate = deferred<void>()
       harness.clientState.generateText = async () => { await gate.promise; return { text: "run the new test suite" } }
-      harness.emit("session.execution.succeeded", { id: `evt-${startedSessionID}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `evt-${startedSessionID}`, data: { sessionID: "session-a" } })
       await tick(30)
       harness.emit("session.execution.started", { data: { sessionID: startedSessionID } })
       gate.resolve()
@@ -574,10 +586,10 @@ test("execution start cancels a pending generation for the current session but n
   }
 })
 
-test("switching the active session keeps per-session suggestions", async () => {
+test("switching the active session discards the previous suggestion", async () => {
   const harness = boot()
   try {
-    harness.emit("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
     await tick(30)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
@@ -588,23 +600,27 @@ test("switching the active session keeps per-session suggestions", async () => {
     harness.setRoute({ type: "session", sessionID: "session-a" })
     await tick(1)
     await harness.dispatchSuggest("log")
-    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+    expect(harness.lastAlert()?.message).toContain("suggestion none")
   } finally {
     harness.unload()
   }
 })
 
-test("a background session completion generates a suggestion while another session is focused", async () => {
+test("a background session completion makes no suggestion while another session is focused", async () => {
   const harness = boot()
+  let calls = 0
   try {
-    harness.emit("session.execution.succeeded", { id: "bg-1", data: { sessionID: "session-b" } })
+    harness.clientState.generateText = async () => { calls++; return { text: "run the new test suite" } }
+    harness.emitTurn("session.execution.succeeded", { id: "bg-1", data: { sessionID: "session-b" } })
     await tick(30)
+    expect(calls).toBe(0)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion none")
     harness.setRoute({ type: "session", sessionID: "session-b" })
-    await tick(1)
+    await tick(30)
+    expect(calls).toBe(0)
     await harness.dispatchSuggest("log")
-    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+    expect(harness.lastAlert()?.message).toContain("suggestion none")
   } finally {
     harness.unload()
   }
@@ -618,7 +634,7 @@ test("revert clears and blocks suggestions until the revert is cleared", async (
       calls++
       return { text: "run the new test suite" }
     }
-    harness.emit("session.execution.succeeded", { id: "revert-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "revert-1", data: { sessionID: "session-a" } })
     await tick(30)
     expect(calls).toBe(1)
     harness.emit("session.revert.staged", { id: "revert-stage", data: { sessionID: "session-a", revert: { messageID: "a1" } } })
@@ -626,7 +642,7 @@ test("revert clears and blocks suggestions until the revert is cleared", async (
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion none")
 
-    harness.emit("session.execution.succeeded", { id: "revert-2", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "revert-2", data: { sessionID: "session-a" } })
     await tick(30)
     expect(calls).toBe(1)
     await harness.dispatchSuggest("log")
@@ -650,13 +666,13 @@ test("a new execution resumes suggestions after a staged revert", async () => {
       calls++
       return { text: "run the new test suite" }
     }
-    harness.emit("session.execution.succeeded", { id: "revert-new-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "revert-new-1", data: { sessionID: "session-a" } })
     await tick(30)
     expect(calls).toBe(1)
     harness.emit("session.revert.staged", { id: "revert-new-stage", data: { sessionID: "session-a", revert: { messageID: "a1" } } })
     await tick(1)
     harness.emit("session.execution.started", { id: "revert-new-started", data: { sessionID: "session-a" } })
-    harness.emit("session.execution.succeeded", { id: "revert-new-2", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "revert-new-2", data: { sessionID: "session-a" } })
     await tick(30)
     expect(calls).toBe(2)
     await harness.dispatchSuggest("log")
@@ -669,7 +685,7 @@ test("a new execution resumes suggestions after a staged revert", async () => {
 test("/suggest toggle disables and clears the suggestion, then re-enabling generates again", async () => {
   const harness = boot()
   try {
-    harness.emit("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
     await tick(30)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
@@ -690,7 +706,7 @@ test("/suggest toggle disables and clears the suggestion, then re-enabling gener
 test("/suggest model override clears a retained suggestion", async () => {
   const harness = boot()
   try {
-    harness.emit("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "evt-1", data: { sessionID: "session-a" } })
     await tick(30)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
@@ -734,7 +750,7 @@ test("sync failures warn separately without consuming the model warning", async 
   try {
     harness.messages.sync = async () => { throw new Error("offline") }
     for (const id of ["sync-1", "sync-2"]) {
-      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
       await tick(30)
     }
     expect(harness.toasts).toHaveLength(1)
@@ -745,7 +761,7 @@ test("sync failures warn separately without consuming the model warning", async 
     expect(harness.lastAlert()?.message).toMatch(/sync \d+ms/)
     harness.messages.sync = async () => {}
     harness.clientState.generateText = async () => { throw new Error("unsupported model") }
-    harness.emit("session.execution.succeeded", { id: "model-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "model-1", data: { sessionID: "session-a" } })
     await tick(30)
     expect(harness.toasts).toHaveLength(2)
     expect(harness.toasts[1]?.message).toContain("/suggest model")
@@ -765,7 +781,7 @@ test("generation logs separate stage durations and sends the configured soft bud
     harness.messages.sync = async () => { clock += 11 }
     harness.clientState.modelList = async () => { clock += 22; return { data: [stubModel] } }
     harness.context.client.generate.text = async (input) => { prompt = input.prompt; clock += 33; return { text: "run the new test suite" } }
-    harness.emit("session.execution.succeeded", { id: "timed", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "timed", data: { sessionID: "session-a" } })
     await tick(30)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("ok stub/suggest 66ms")
@@ -781,7 +797,7 @@ test("diagnostics use a centered bounded dialog with focused keyboard scrolling 
   const harness = boot(80, 24)
   try {
     for (let i = 0; i < 20; i++) {
-      harness.emit("session.execution.succeeded", { id: `log-${i}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `log-${i}`, data: { sessionID: "session-a" } })
       await tick(10)
     }
     await harness.dispatchSuggest("log")
@@ -826,7 +842,7 @@ test("mid-flight session eligibility loss cancels and logs aborted instead of em
         harness.sessions.get("session-a")!.status = "running"
         return { text: reply }
       }
-      harness.emit("session.execution.succeeded", { id: `ineligible-${reply}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `ineligible-${reply}`, data: { sessionID: "session-a" } })
       await tick(30)
       await harness.dispatchSuggest("log")
       const log = harness.lastAlert()?.message ?? ""
@@ -847,7 +863,7 @@ test("overlong replies keep whole sentences or are skipped and logged", async ()
     const harness = boot(100, 40, plugin, { maxChars: 20 })
     try {
       harness.clientState.generateText = async () => ({ text: reply })
-      harness.emit("session.execution.succeeded", { id: `overlong-${shown}`, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: `overlong-${shown}`, data: { sessionID: "session-a" } })
       await tick(30)
       await harness.dispatchSuggest("log")
       const log = harness.lastAlert()?.message ?? ""
@@ -864,7 +880,7 @@ test("overlong refusals are logged as empty before and after shortening", async 
     const harness = boot(100, 40, plugin, { maxChars: 20 })
     try {
       harness.clientState.generateText = async () => ({ text: reply })
-      harness.emit("session.execution.succeeded", { id: reply, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id: reply, data: { sessionID: "session-a" } })
       await tick(30)
       await harness.dispatchSuggest("log")
       const log = harness.lastAlert()?.message ?? ""
@@ -880,14 +896,14 @@ test("NONE replies omit char count on empty diagnostics while whitespace replies
   const harness = boot()
   try {
     harness.clientState.generateText = async () => ({ text: "NONE" })
-    harness.emit("session.execution.succeeded", { id: "none-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "none-1", data: { sessionID: "session-a" } })
     await tick(30)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("empty stub/suggest")
     expect(harness.lastAlert()?.message).not.toContain("4 chars")
 
     harness.clientState.generateText = async () => ({ text: "   " })
-    harness.emit("session.execution.succeeded", { id: "ws-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "ws-1", data: { sessionID: "session-a" } })
     await tick(30)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("3 chars")
@@ -901,7 +917,7 @@ test("cancels generation queued while updateState is awaiting during toggle or m
     const harness = boot()
     try {
       harness.setBeforeStoreUpdate(async () => {
-        harness.emit("session.execution.succeeded", { id: `during-${cmd ?? "toggle"}`, data: { sessionID: "session-a" } })
+        harness.emitTurn("session.execution.succeeded", { id: `during-${cmd ?? "toggle"}`, data: { sessionID: "session-a" } })
       })
       await harness.dispatchSuggest(cmd)
       harness.setBeforeStoreUpdate(undefined)
@@ -932,7 +948,7 @@ test("a quick double toggle flips twice and toasts the values actually written",
 test("accept layer has no target and its commands are enabled only for an eligible composer", async () => {
   const harness = boot()
   try {
-    harness.emit("session.execution.succeeded", { id: "evt-accept", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "evt-accept", data: { sessionID: "session-a" } })
     await tick(40)
     const accept = harness.commands.get("ghost.accept.tab")
     expect(accept).toBeDefined()
@@ -968,7 +984,7 @@ test("accepted suggestion returns when the composer is emptied or undone", async
     Object.assign(editor, { getClipboardText: () => "" })
     editor.focus()
     Object.assign(harness.context.renderer, { currentFocusedEditor: editor })
-    harness.emit("session.execution.succeeded", { id: "retain-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "retain-1", data: { sessionID: "session-a" } })
     await tick(40)
     await frame()
     const accept = harness.commands.get("ghost.accept.tab")!
@@ -1016,7 +1032,7 @@ test("a suggestion counts as shown once and as accepted when inserted", async ()
     Object.assign(harness.context.renderer, { currentFocusedEditor: editor })
     expect(await log()).toContain("None shown yet.")
 
-    harness.emit("session.execution.succeeded", { id: "usage-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "usage-1", data: { sessionID: "session-a" } })
     await tick(40)
     await frame()
     editor.setText("draft")
@@ -1030,7 +1046,7 @@ test("a suggestion counts as shown once and as accepted when inserted", async ()
     expect(await log()).toContain("stub/suggest 1/1 accepted (100%)")
 
     editor.setText("")
-    harness.emit("session.execution.succeeded", { id: "usage-2", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "usage-2", data: { sessionID: "session-a" } })
     await tick(40)
     await frame()
     expect(await log()).toContain("stub/suggest 1/2 accepted (50%)")
@@ -1057,7 +1073,7 @@ test("an unknown model override retries, then warns with the hint, and fails fas
     const turn = async (id: string) => {
       generations = 0
       lists.length = 0
-      harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+      harness.emitTurn("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
       await tick(60)
     }
 
@@ -1087,7 +1103,7 @@ test("exhausted retries for a listed model warn with the server error and no hin
   const harness = quickRetries()
   try {
     harness.clientState.generateText = async () => { throw new Error("Model unavailable: stub/suggest") }
-    harness.emit("session.execution.succeeded", { id: "unavailable-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "unavailable-1", data: { sessionID: "session-a" } })
     await tick(60)
     expect(harness.toasts.map((toast) => toast.message)).toEqual(["Suggestions unavailable for stub/suggest: Model unavailable: stub/suggest"])
     await harness.dispatchSuggest("log")
@@ -1103,7 +1119,7 @@ test("a provider request error warns with the server error, no hint, and logs as
     harness.clientState.generateText = async () => {
       throw Object.assign(new Error("Header 'Authorization' has invalid value"), { _tag: "ProviderRequestError", name: "ProviderRequestError" })
     }
-    harness.emit("session.execution.succeeded", { id: "provider-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "provider-1", data: { sessionID: "session-a" } })
     await tick(60)
     expect(harness.toasts.map((toast) => toast.message)).toEqual(["Suggestions unavailable for stub/suggest: Header 'Authorization' has invalid value"])
     await harness.dispatchSuggest("log")
@@ -1121,7 +1137,7 @@ test("a successful retry produces no toast", async () => {
       if (++calls === 1) throw modelNotFound()
       return { text: "run the new test suite" }
     }
-    harness.emit("session.execution.succeeded", { id: "retry-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "retry-1", data: { sessionID: "session-a" } })
     await tick(60)
     expect(calls).toBe(2)
     expect(harness.toasts).toHaveLength(0)
@@ -1139,7 +1155,7 @@ test("an empty catalog on the default model path logs without a toast", async ()
     harness.clientState.modelDefault = async () => ({ data: undefined })
     let generations = 0
     harness.clientState.generateText = async () => { generations++; return {} }
-    harness.emit("session.execution.succeeded", { id: "empty-catalog", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "empty-catalog", data: { sessionID: "session-a" } })
     await tick(40)
     expect(generations).toBe(0)
     expect(harness.toasts).toHaveLength(0)
@@ -1172,7 +1188,7 @@ async function variantRequests(options: Record<string, unknown>, run: (harness: 
 }
 
 const turn = async (harness: ReturnType<typeof boot>, id: string) => {
-  harness.emit("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
+  harness.emitTurn("session.execution.succeeded", { id, data: { sessionID: "session-a" } })
   await tick(60)
 }
 
@@ -1289,7 +1305,7 @@ test("/suggest doctor success clears missing-model memory written by a failed no
       if (ok) return { text: "OK" }
       throw modelNotFound()
     }
-    harness.emit("session.execution.succeeded", { id: "miss-1", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "miss-1", data: { sessionID: "session-a" } })
     await tick(80)
     expect(calls).toBe(3)
     calls = 0
@@ -1298,7 +1314,7 @@ test("/suggest doctor success clears missing-model memory written by a failed no
     expect(harness.lastAlert()?.message).toContain("1. openai/nope (primary): ok")
     calls = 0
     ok = false
-    harness.emit("session.execution.succeeded", { id: "miss-2", data: { sessionID: "session-a" } })
+    harness.emitTurn("session.execution.succeeded", { id: "miss-2", data: { sessionID: "session-a" } })
     await tick(80)
     expect(calls).toBe(3)
   } finally {
@@ -1390,37 +1406,118 @@ test("TUI subscribes to the same session events as Desktop and removes listeners
 })
 
 
-test("TUI reloads plugin options after config.updated", async () => {
-  const harness = boot()
-  const models: unknown[] = []
+test("TUI typing during debounce does not cancel pending generation and restores on clear", async () => {
+  const harness = boot(100, 40, plugin, { idleDelayMs: 40 })
+  let editor!: TextareaRenderable
+  const claim = harness.slots.claims[0] as { render: (input: object) => JSX.Element }
+  const composer = await testRender(() => (
+    <box>
+      <textarea ref={(node: TextareaRenderable) => { editor = node }} />
+      {claim.render({ sessionID: "session-a", mode: "normal" })}
+    </box>
+  ))
+  const frame = () => harness.frame.callback!(0)
   try {
-    harness.clientState.generateText = async (...args: unknown[]) => {
-      models.push((args[0] as { model: unknown }).model)
-      return { text: "run the new test suite" }
+    let calls = 0
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "run the test suite" }
     }
-    harness.emit("session.execution.succeeded", { id: "config-initial", data: { sessionID: "session-a" } })
-    await tick(30)
-    expect(models).toEqual([{ providerID: "stub", id: "suggest" }])
+    Object.assign(editor, { getClipboardText: () => "" })
+    editor.focus()
+    Object.assign(harness.context.renderer, { currentFocusedEditor: editor })
+    harness.emitTurn("session.execution.succeeded", { id: "typing-pending", data: { sessionID: "session-a" } })
+    await tick(5)
+    harness.context.renderer.keyInput.emit(
+      "keypress",
+      new KeyEvent({ name: "x", ctrl: false, meta: false, shift: false, option: false, sequence: "x", raw: "x", number: false, eventType: "press", source: "raw" }),
+    )
+    editor.insertText("draft")
+    await frame()
+    const acceptBefore = harness.commands.get("ghost.accept.tab")!
+    expect(typeof acceptBefore.enabled === "function" ? acceptBefore.enabled() : acceptBefore.enabled).toBe(false)
+    await tick(60)
+    expect(calls).toBe(1)
+    editor.setText("")
+    await frame()
+    const accept = harness.commands.get("ghost.accept.tab")!
+    expect(typeof accept.enabled === "function" ? accept.enabled() : accept.enabled).toBe(true)
+    expect(accept.run()).not.toBe(false)
+    expect(editor.plainText).toBe("run the test suite")
+    expect(calls).toBe(1)
+  } finally {
+    composer.renderer.destroy()
+    harness.unload()
+  }
+})
 
-    harness.clientState.rpcCall = async () => ({
-      output: {
-        options: {
-          model: "other/model",
-          idleDelayMs: 5,
-          acceptKeys: ["ctrl+enter"],
-          maxChars: 200,
-        },
-      },
-    })
-    harness.emit("config.updated", {})
-    await tick(180)
-    expect(models.at(-1)).toEqual({ providerID: "other", id: "model" })
-    expect(harness.commands.has("ghost.accept.ctrl+enter")).toBe(true)
-    const stale = harness.commands.get("ghost.accept.tab")!
-    expect(typeof stale.enabled === "function" ? stale.enabled() : stale.enabled).toBe(false)
-    expect(harness.listenerCount("config.updated")).toBe(1)
+test("TUI compaction recovery regenerates once and dedupes the same turn", async () => {
+  const harness = boot(100, 40, plugin, { idleDelayMs: 5 })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "compact suggestion" }
+    }
+    harness.emitTurn("session.execution.succeeded", { id: "before-compact", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(1)
+    harness.emit("session.compaction.started", { id: "compact-start", data: { sessionID: "session-a" } })
+    await tick(10)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion none")
+    harness.emit("session.compaction.ended", { id: "compact-end", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(2)
+    harness.emit("session.execution.succeeded", { id: "same-turn-success", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(2)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
   } finally {
     harness.unload()
-    expect(harness.listenerCount("config.updated")).toBe(0)
+  }
+})
+
+test("TUI retains a busy completion until an idle status event arrives", async () => {
+  const harness = boot(100, 40, plugin, { idleDelayMs: 0 })
+  let calls = 0
+  try {
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "busy recovery suggestion" }
+    }
+    harness.sessions.get("session-a")!.status = "running"
+    harness.emitTurn("session.execution.succeeded", { id: "busy-turn", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(0)
+    harness.sessions.get("session-a")!.status = "idle"
+    harness.emit("session.status", { id: "idle-event", data: { sessionID: "session-a", status: { type: "idle" } } })
+    await tick(30)
+    expect(calls).toBe(1)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
+  } finally {
+    harness.unload()
+  }
+})
+
+test("/suggest doctor stops when the session moves to another allowed location", async () => {
+  const harness = boot(100, 40, createGhostPlugin(undefined, undefined, [60, 60]), { disabledPaths: ["/project/secret"] })
+  let calls = 0
+  try {
+    harness.sessions.get("session-a")!.location = { directory: "/project/open" }
+    harness.clientState.generateText = async () => {
+      calls++
+      throw modelNotFound()
+    }
+    const check = harness.dispatchSuggest("doctor")
+    for (let index = 0; index < 20 && calls === 0; index++) await tick(5)
+    harness.sessions.get("session-a")!.location = { directory: "/project/other" }
+    await check
+    expect(calls).toBe(1)
+    expect(harness.lastAlert()?.message).toBe("Session changed during the model check.")
+  } finally {
+    harness.unload()
   }
 })

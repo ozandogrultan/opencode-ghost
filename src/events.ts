@@ -53,16 +53,11 @@ export function sessionEventAction(type: string, data: unknown): SessionEventAct
     case "session.deleted":
       return { type: "deleted" }
     case "session.execution.succeeded":
-    case "session.execution.failed":
-    case "session.execution.interrupted":
     case "session.compaction.ended":
-    case "session.compaction.failed":
-    case "session.idle":
       return { type: "schedule" }
     case "session.status": {
       const status = eventStatusType(data)
       if (status === "busy") return { type: "cancel" }
-      if (status === "idle") return { type: "schedule" }
       return { type: "ignore" }
     }
     default:

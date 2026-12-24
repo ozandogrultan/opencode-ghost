@@ -9,19 +9,20 @@ test("shared session event policy maps cancel, schedule and delete events", () =
     expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "revert" })
   }
   expect(sessionEventAction("session.revert.cleared", { sessionID: "s1" })).toEqual({ type: "revert-cleared" })
+  for (const type of ["session.execution.succeeded", "session.compaction.ended"]) {
+    expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "schedule" })
+  }
   for (const type of [
-    "session.execution.succeeded",
     "session.execution.failed",
     "session.execution.interrupted",
-    "session.compaction.ended",
     "session.compaction.failed",
     "session.idle",
   ]) {
-    expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "schedule" })
+    expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "ignore" })
   }
   expect(sessionEventAction("session.deleted", { id: "s1" })).toEqual({ type: "deleted" })
   expect(sessionEventAction("session.status", { status: { type: "busy" } })).toEqual({ type: "cancel" })
-  expect(sessionEventAction("session.status", { status: { type: "idle" } })).toEqual({ type: "schedule" })
+  expect(sessionEventAction("session.status", { status: { type: "idle" } })).toEqual({ type: "ignore" })
   expect(sessionEventAction("session.status", { status: { type: "waiting" } })).toEqual({ type: "ignore" })
   expect(sessionEventAction("session.unknown", {})).toEqual({ type: "ignore" })
   expect(GHOST_SESSION_EVENTS).toContain("session.status")

@@ -1,22 +1,25 @@
 import { expect, test } from "bun:test"
-import { COMPLETION_HISTORY_LIMIT, createLifecycle } from "../src/lifecycle"
+import { COMPLETION_HISTORY_LIMIT, createSessionLifecycle } from "../src/lifecycle"
 
 test("completion history retains recent IDs and evicts the oldest at the cap", async () => {
-  let clears = 0
-  const lifecycle = createLifecycle(0, () => true, async () => {}, () => { clears++ })
+  let calls = 0
+  const lifecycle = createSessionLifecycle(0, () => true, async () => { calls++ }, () => {})
   for (let i = 0; i <= COMPLETION_HISTORY_LIMIT; i++) lifecycle.succeeded(String(i), "current")
-  expect(clears).toBe(COMPLETION_HISTORY_LIMIT + 1)
+  await Bun.sleep(10)
+  expect(calls).toBe(1)
   lifecycle.succeeded("1", "current")
   lifecycle.succeeded(String(COMPLETION_HISTORY_LIMIT), "current")
-  expect(clears).toBe(COMPLETION_HISTORY_LIMIT + 1)
+  await Bun.sleep(10)
+  expect(calls).toBe(1)
   lifecycle.succeeded("0", "current")
-  expect(clears).toBe(COMPLETION_HISTORY_LIMIT + 2)
+  await Bun.sleep(10)
+  expect(calls).toBe(2)
   lifecycle.dispose()
 })
 
 test("completion dedupe includes out-of-order repeats and ignores other sessions", async () => {
   const calls: string[] = []
-  const lifecycle = createLifecycle(0, (id) => id === "current", async (id) => { calls.push(id) }, () => {})
+  const lifecycle = createSessionLifecycle(0, (id) => id === "current", async (id) => { calls.push(id) }, () => {})
   lifecycle.succeeded("a", "other")
   lifecycle.succeeded("a", "current")
   await Bun.sleep(10)
@@ -30,7 +33,7 @@ test("completion dedupe includes out-of-order repeats and ignores other sessions
 
 test("finished events coalesce and repeated completion IDs do not generate again", async () => {
   let calls = 0
-  const lifecycle = createLifecycle(10, () => true, async () => { calls++ }, () => {})
+  const lifecycle = createSessionLifecycle(10, () => true, async () => { calls++ }, () => {})
   try {
     lifecycle.succeeded("first", "session")
     lifecycle.succeeded("second", "session")
@@ -49,17 +52,17 @@ test("finished events coalesce and repeated completion IDs do not generate again
 test("cancel invalidates late responses and new completion aborts old work", async () => {
   const pending: Array<{ signal: AbortSignal; finish: () => void }> = []
   const visible: string[] = []
-  const lifecycle = createLifecycle(0, () => true, async (id, signal) => {
+  const lifecycle = createSessionLifecycle(0, () => true, async (id, signal) => {
     await new Promise<void>((finish) => pending.push({ signal, finish }))
     if (!signal.aborted) visible.push(id)
   }, () => { visible.length = 0 })
-  const first = lifecycle.run("first")
-  lifecycle.succeeded("new", "next")
+  const first = lifecycle.run("session")
+  lifecycle.succeeded("new", "session")
   expect(pending[0].signal.aborted).toBe(true)
   pending[0].finish()
   await first
   await Bun.sleep(10)
-  lifecycle.cancel()
+  lifecycle.cancel("session")
   expect(pending[1].signal.aborted).toBe(true)
   pending[1].finish()
   await Bun.sleep(0)
@@ -67,12 +70,12 @@ test("cancel invalidates late responses and new completion aborts old work", asy
   lifecycle.dispose()
 })
 
-test("navigation, typing, disable, start and unload share cancellation for pending and active work", async () => {
+test("navigation, disable, start and unload share cancellation for pending and active work", async () => {
   let allowed = true
   let calls = 0
   let signal: AbortSignal | undefined
   let finish: (() => void) | undefined
-  const lifecycle = createLifecycle(10, () => allowed, async (_id, current) => {
+  const lifecycle = createSessionLifecycle(10, () => allowed, async (_id, current) => {
     calls++
     signal = current
     await new Promise<void>((resolve) => { finish = resolve })
@@ -97,37 +100,25 @@ test("navigation, typing, disable, start and unload share cancellation for pendi
   expect(calls).toBe(1)
 })
 
-test("input interruption aborts active and pending work without clearing a retained suggestion", async () => {
+test("cancel stops a pending completion and a later completion still generates", async () => {
   let clears = 0
   let calls = 0
-  let signal: AbortSignal | undefined
-  let finish: (() => void) | undefined
-  const lifecycle = createLifecycle(10, () => true, async (_id, current) => {
-    calls++
-    signal = current
-    await new Promise<void>((resolve) => { finish = resolve })
-  }, () => { clears++ })
+  const lifecycle = createSessionLifecycle(0, () => true, async () => { calls++ }, () => { clears++ })
   lifecycle.succeeded("pending", "session")
-  lifecycle.interrupt()
+  lifecycle.cancel("session")
   await Bun.sleep(20)
   expect(calls).toBe(0)
-  expect(clears).toBe(1)
-  const active = lifecycle.run("session")
-  expect(clears).toBe(2)
-  lifecycle.interrupt()
-  expect(signal?.aborted).toBe(true)
-  expect(clears).toBe(2)
-  finish?.()
-  await active
+  expect(clears).toBeGreaterThan(0)
+  lifecycle.succeeded("next", "session")
+  await Bun.sleep(20)
   expect(calls).toBe(1)
   lifecycle.dispose()
-  expect(clears).toBe(3)
 })
 
 test("a rejected generate is reported and does not prevent later scheduled runs", async () => {
   let calls = 0
   const errors: string[] = []
-  const lifecycle = createLifecycle(0, () => true, async () => {
+  const lifecycle = createSessionLifecycle(0, () => true, async () => {
     calls++
     if (calls === 1) throw new Error("unexpected failure")
   }, () => {}, undefined, (error, id) => errors.push(`${id}:${(error as Error).message}`))
@@ -145,7 +136,7 @@ test("a rejected generate is reported and does not prevent later scheduled runs"
 
 test("warning is shown only once per load and never after unload", () => {
   let warnings = 0
-  const lifecycle = createLifecycle(0, () => true, async () => {}, () => {})
+  const lifecycle = createSessionLifecycle(0, () => true, async () => {}, () => {})
   lifecycle.warn(() => warnings++)
   lifecycle.warn(() => warnings++)
   lifecycle.dispose()
@@ -155,7 +146,7 @@ test("warning is shown only once per load and never after unload", () => {
 
 test("warning can be re-armed", () => {
   let warnings = 0
-  const lifecycle = createLifecycle(0, () => true, async () => {}, () => {})
+  const lifecycle = createSessionLifecycle(0, () => true, async () => {}, () => {})
   lifecycle.warn(() => warnings++)
   lifecycle.resetWarning()
   lifecycle.warn(() => warnings++)
@@ -166,7 +157,7 @@ test("warning can be re-armed", () => {
 test("completion gates on observation, not idleness, and the run re-checks after the delay", async () => {
   let idle = false
   const calls: string[] = []
-  const lifecycle = createLifecycle(10, () => idle, async (id) => { calls.push(id) }, () => {}, (id) => id === "current")
+  const lifecycle = createSessionLifecycle(10, () => idle, async (id) => { calls.push(id) }, () => {}, (id) => id === "current")
   lifecycle.succeeded("a", "other")
   lifecycle.succeeded("b", "current")
   expect(lifecycle.active()).toBe(true)
@@ -175,4 +166,20 @@ test("completion gates on observation, not idleness, and the run re-checks after
   expect(calls).toEqual(["current"])
   expect(lifecycle.active()).toBe(false)
   lifecycle.dispose()
+})
+
+test("forget removes per-session state and completion history", async () => {
+  let clears = 0
+  const calls: string[] = []
+  const lifecycle = createSessionLifecycle(0, () => true, async (id) => { calls.push(id) }, () => { clears++ })
+  lifecycle.succeeded("done", "session")
+  await Bun.sleep(10)
+  expect(calls).toEqual(["session"])
+  lifecycle.forget("session")
+  expect(lifecycle.active("session")).toBe(false)
+  lifecycle.succeeded("done", "session")
+  await Bun.sleep(10)
+  expect(calls).toEqual(["session", "session"])
+  lifecycle.dispose()
+  expect(clears).toBeGreaterThan(0)
 })

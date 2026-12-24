@@ -12,9 +12,12 @@ expected result, not a particular test script.
    (`bun run build:gui`) before launching; never test an old bundle.
 2. Use an isolated project and isolated home/config/data/state directories. Do
    not modify the normal OpenCode profile.
-3. Register the plugin with a deterministic model or mock provider. Set
-   `model` explicitly, use `idleDelayMs: 10` for automated runs (default 500 is
-   fine for a human run), and keep `acceptKeys` at its default `["tab", "right"]`
+3. Register the plugin with a deterministic model or mock provider. TUI reads
+   its startup registration and options from `cli.json`; Desktop reads them from
+   `opencode.json`. Put the same plugin entry and options in both config files
+   when verifying both clients (`./install.sh` copies merged options to both).
+   Set `model` explicitly, use `idleDelayMs: 10` for automated runs (default 500
+   is fine for a human run), and keep `acceptKeys` at its default `["tab", "right"]`
    unless a scenario changes it.
 4. For a deterministic model, provide two responses per normal turn in this
    order: the assistant reply to the user message, then the next-prompt
@@ -65,7 +68,8 @@ No user message is sent and no assistant reply is started. Screenshot.
 4. Delete the entire draft (or undo the insertion) back to an empty composer.
 5. Verify the same ghost `commit the changes` returns without another model
    request or generation toast.
-6. Start another turn and wait for `run the tests` to appear. Press `Right`.
+6. Start another turn (provide assistant reply `Second answer.` and suggestion
+   `run the tests`), wait for `run the tests` to appear, and press `Right`.
 7. Verify the suggestion becomes editable text and does not submit.
 
 Expected: both default accept keys insert without submitting; accepted text is
@@ -99,18 +103,19 @@ drafts suppress display and acceptance.
 Expected: the draft wins over the suggestion; the suggestion is cleared on the
 new turn and replaced only by the new turn's suggestion. Screenshot.
 
-### 6. Typing during debounce and cancellation
+### 6. Typing during debounce keeps pending generation
 
 1. Configure `idleDelayMs` around 700 ms.
 2. Submit a prompt and let the assistant reply finish.
 3. Before the debounce expires, type `typing before debounce`.
 4. Wait longer than the debounce and inspect pending model calls and the
-   composer.
-5. Delete the draft back to empty and wait again.
+   composer. The suggestion request completes in the background while the
+   draft is present; no ghost appears over the draft.
+5. Delete the draft back to empty.
 
-Expected: typing cancels the pending generation; no suggestion request is sent,
-no ghost appears after the delay, and clearing the draft does not start a late
-generation.
+Expected: the pending suggestion finishes and appears immediately when the
+composer becomes empty, without another model request. Starting a new execution
+or leaving the session still cancels pending work.
 
 ### 7. Unusable reply guardrails
 
@@ -143,20 +148,20 @@ shows the outcome for each.
 Expected: a reverted session clears and blocks suggestions; clearing the revert
 (redo or a new execution) resumes generation and shows the new suggestion.
 
-### 9. Session switching keeps per-session suggestions
+### 9. Session switching discards suggestions and stops background generation
 
 1. In session A, complete a turn and wait for ghost `A suggestion`.
 2. Create or switch to a new session B; verify the home/new-session view has no
-   ghost from A.
+   ghost from A and no request is made.
 3. Complete a turn in B and wait for ghost `B suggestion`.
-4. Switch back to A.
-5. Verify A's conversation is visible and `A suggestion` is restored without a
-   new model request.
-6. Switch back to B and verify `B suggestion` is restored.
+4. Switch back to A; verify `A suggestion` is not retained or recreated.
+5. Switch back to B; verify `B suggestion` was discarded on the switch.
+6. If another session or subagent completes while A is focused, verify no
+   suggestion request is sent and switching to that session shows no ghost.
 
-Expected: suggestions are stored per session; switching sessions never displays
-another session's ghost and restoring a retained suggestion sends no request.
-Screenshot both sessions and each switch.
+Expected: only the visible session generates after a completed turn; switching
+sessions cancels pending work and discards the previous suggestion. Screenshot
+both sessions and each switch.
 
 ### 10. Toggle off and re-enable
 
@@ -260,15 +265,19 @@ the model, the next turn produces a ghost normally.
 ### 17. Disabled paths
 
 1. In an isolated run, configure `disabledPaths` to the active project directory
-   (or `~` expansion equivalent in a normal profile) and restart.
+   (or a `~/...` or symlinked alias of it) and restart.
 2. Submit a prompt and let the turn finish; wait past the debounce.
 3. Verify no suggestion request is sent and no ghost appears.
 4. Run `/suggest doctor`; verify the disabled-directory message.
 5. Repeat in a sibling directory outside the disabled path and verify a ghost
    still appears there.
+6. On Desktop, if path resolution fails (missing server RPC or error), verify
+   generation stays blocked and a resolution warning appears instead of failing
+   open.
 
-Expected: the disabled directory and its descendants fail closed, while a
-sibling with a similar prefix is unaffected.
+Expected: canonical/symlinked/`~/...` disabled directories and descendants fail
+closed, resolution failures fail closed, and a sibling with a similar prefix is
+unaffected.
 
 ### 18. Persistence across restart
 
@@ -285,7 +294,20 @@ sibling with a similar prefix is unaffected.
 Expected: enabled, debug, and runtime model override persist in the same
 profile; temporary diagnostics, cooldowns, usage counts, and suggestions reset.
 
-### 19. Teardown
+
+### 19. Compaction recovery
+
+1. Complete a turn and wait for a ghost.
+2. Trigger session compaction (auto-compaction or a provider/test setup that
+   emits `session.compaction.started` then `session.compaction.ended`).
+3. Verify the ghost clears while compaction is running.
+4. After compaction finishes, verify the suggestion is regenerated for the
+   same turn without a duplicate request.
+
+Expected: compaction clears the old ghost, then recovery regenerates once; failed
+or interrupted turns and idle status events do not schedule extra generations.
+
+### 20. Teardown
 
 1. With a ghost visible, disable suggestions with `/suggest` and verify the
    ghost clears.

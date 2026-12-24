@@ -1,6 +1,9 @@
 import { Plugin } from "@opencode/plugin"
-import { parseDisabledPaths } from "./paths"
+import { removedOptionKeys } from "./options"
+import { canonicalPath, isDisabledDirectory, parseDisabledPaths } from "./paths"
 import { GhostRpc, isGhostGenerateInput, isGhostResolvePathsInput } from "./rpc"
+
+const MAX_DISABLED_PATHS = 256
 
 export default Plugin.define({
   id: "ghost",
@@ -9,6 +12,10 @@ export default Plugin.define({
     await ctx.rpc.register(GhostRpc, {
       generate: async (input, call) => {
         if (!isGhostGenerateInput(input)) throw new Error("Invalid Ghost generate input")
+        const disabled = parseDisabledPaths(ctx.options?.disabledPaths).paths
+        if (disabled.length > 0 && isDisabledDirectory(input.directory, disabled)) {
+          throw new Error("Suggestions are disabled for this directory.")
+        }
         const request = {
           prompt: input.prompt,
           model: {
@@ -25,9 +32,24 @@ export default Plugin.define({
       },
       resolvePaths: async (input) => {
         if (!isGhostResolvePathsInput(input)) throw new Error("Invalid Ghost resolvePaths input")
-        return parseDisabledPaths(input.paths)
+        if (input.paths.length > MAX_DISABLED_PATHS) throw new Error("Too many Ghost disabledPaths")
+        const parsed = parseDisabledPaths(input.paths)
+        if (input.directory === undefined) return parsed
+        const directory = input.directory.trim()
+        if (!directory) return { ...parsed, disabled: parsed.paths.length > 0 }
+        const canonical = canonicalPath(directory)
+        return {
+          ...parsed,
+          directory: canonical,
+          disabled: parsed.paths.length > 0 && isDisabledDirectory(canonical, parsed.paths),
+        }
       },
-      options: async () => ({ options: { ...ctx.options } }),
+      options: async () => {
+        const removed = new Set(removedOptionKeys(ctx.options))
+        return {
+          options: Object.fromEntries(Object.entries(ctx.options ?? {}).filter(([key]) => !removed.has(key))),
+        }
+      },
     })
   },
 })

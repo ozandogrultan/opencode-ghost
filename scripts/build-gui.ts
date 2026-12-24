@@ -1,7 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const root = process.cwd()
+const root = fileURLToPath(new URL("..", import.meta.url))
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string }
 const manifestPath = join(root, "gui", "plugin.toml")
 const manifest = readFileSync(manifestPath, "utf8").replace(/^version = ".*"$/m, `version = "${pkg.version}"`)

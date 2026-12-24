@@ -20,7 +20,7 @@ import {
   resolveOptions,
   stableStringify,
 } from "../src/options"
-import { isDisabledDirectory, parseDisabledPaths } from "../src/paths-browser"
+import { parseDisabledPaths } from "../src/paths-browser"
 import { createMemoryGhostState, initialGhostState, type GhostRuntimeState, type GhostStateStorage } from "../src/state"
 import { createMissingModels } from "../src/stateless"
 import { createCatalog, graphemeLength } from "../src/text"
@@ -116,7 +116,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
   const displayLog = createDiagnostics()
   const usage = createUsage()
   const turns = createTurnTracker()
-  const suggestions = new Map<string, Suggestion>()
+  let suggestion: Suggestion | undefined
   const revertState = new Map<string, boolean>()
   const predictions = new Map<string, Prediction>()
   let acceptedSuggestions = new WeakSet<Suggestion>()
@@ -124,11 +124,25 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
   let disposed = false
   let warned = false
   let syncWarned = false
+  let pathWarned = false
   let lastGhost: string | undefined
-  let disabledPaths = opts.disabledPaths
+  let displayError: string | undefined
+  let pathRequest = 0
+  let pathStatus: "pending" | "resolved" | "failed" = "pending"
+  let resolvedSessionKey: string | undefined
+  let resolvedSourceDirectory: string | undefined
+  let pathDirectory: string | undefined
+  let resolvedDirectoryDisabled = true
   let latestRawDisabledPaths = rawDisabledPaths(rawOptions)
   let pathResolution: Promise<void> = Promise.resolve()
   let optionsReloadTimers: ReturnType<typeof setTimeout>[] = []
+  let optionsRequest = 0
+  const pendingCompletions = new Set<string>()
+  const rememberPending = (key: string) => {
+    pendingCompletions.delete(key)
+    pendingCompletions.add(key)
+    if (pendingCompletions.size > 1024) pendingCompletions.delete(pendingCompletions.values().next().value!)
+  }
 
   const currentSession = (): Session | null => sessions.Routed()
   const currentKey = (): string | undefined => {
@@ -153,13 +167,19 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     const internal = (session as Session & { revert?: unknown }).revert
     return internal !== undefined && internal !== null
   }
-  const isDisabledSession = (session: Session) =>
-    disabledPaths.length > 0 && isDisabledDirectory(session.directory, disabledPaths)
+  const isDisabledSession = (session: Session | null | undefined) => {
+    if (latestRawDisabledPaths.length === 0) return false
+    if (!session || pathStatus !== "resolved") return true
+    if (resolvedSessionKey !== sessionKey(session)) return true
+    if (resolvedSourceDirectory !== session.directory) return true
+    return resolvedDirectoryDisabled
+  }
   const canGenerate = (session: Session) => {
     const live = latestSession(session)
     return (
       !disposed &&
       stateStorage.get().enabled &&
+      isCurrentKey(sessionKey(live)) &&
       !isDisabledSession(live) &&
       !isReverted(live) &&
       statusOf(live) === "idle"
@@ -167,7 +187,12 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
   }
   const canSchedule = (session: Session) => {
     const live = latestSession(session)
-    return !disposed && stateStorage.get().enabled && !isReverted(live) && statusOf(live) === "idle"
+    return !disposed && stateStorage.get().enabled && isCurrentKey(sessionKey(live)) && !isReverted(live)
+  }
+  const setRevertState = (key: string, value: boolean) => {
+    revertState.delete(key)
+    revertState.set(key, value)
+    if (revertState.size > 1024) revertState.delete(revertState.keys().next().value!)
   }
 
   const note = (entry: Omit<DiagnosticEntry, "at">) => {
@@ -186,6 +211,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     const status = statusOf(session)
     if (status !== "idle") return `session ${status}`
     if (isReverted(session)) return "session reverted"
+    if (isDisabledSession(session)) return "session disabled"
     if (!composer.Active()) return "no active composer"
     if (composer.Composing()) return "composer composing"
     if (pickerOpen()) return "composer picker open"
@@ -195,19 +221,19 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
 
   const currentSuggestion = (): Suggestion | undefined => {
     const session = currentSession()
-    return session ? suggestions.get(sessionKey(session)) : undefined
+    return session && suggestion?.sessionKey === sessionKey(session) ? suggestion : undefined
   }
 
   const syncGhost = () => {
     if (disposed) return
     const session = currentSession()
-    const current = session ? suggestions.get(sessionKey(session)) : undefined
+    const current = currentSuggestion()
     const ready =
       !!session &&
       !!current &&
-      current.sessionKey === sessionKey(session) &&
       statusOf(session) === "idle" &&
       !isReverted(session) &&
+      !isDisabledSession(session) &&
       composer.Active() &&
       !composer.Composing() &&
       !pickerOpen() &&
@@ -215,13 +241,18 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     const desired = ready ? current.text : undefined
     let status = current ? displayStatusFor(current, session) : undefined
     if (desired !== lastGhost) {
-      lastGhost = desired
       try {
         if (desired) composer.SetGhostText(desired, { kind: "suggestion" })
         else composer.ClearGhostText()
+        lastGhost = desired
+        displayError = undefined
       } catch (error) {
+        const detail = errorDetail(error)
         status = "display failed"
-        notify(`Ghost display failed: ${errorDetail(error)}`, "error")
+        if (displayError !== detail) {
+          displayError = detail
+          notify(`Ghost display failed: ${detail}`, "error")
+        }
       }
     }
     displayTracker.track(current ? {
@@ -252,19 +283,21 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     prediction.controller?.abort()
     prediction.controller = undefined
     prediction.runId++
+    predictions.delete(key)
   }
 
   const cancelPredictionForKey = (key: string, clearSuggestion = true) => {
     interruptPrediction(key)
-    if (clearSuggestion) suggestions.delete(key)
-    if (isCurrentKey(key)) syncGhost()
+    if (clearSuggestion && suggestion?.sessionKey === key) suggestion = undefined
+    if (isCurrentKey(key) || clearSuggestion) syncGhost()
   }
 
   const cancelAllPredictions = (clearSuggestions = true) => {
     for (const key of [...predictions.keys()]) interruptPrediction(key)
     if (clearSuggestions) {
-      suggestions.clear()
+      suggestion = undefined
       acceptedSuggestions = new WeakSet<Suggestion>()
+      pendingCompletions.clear()
     }
     syncGhost()
   }
@@ -288,6 +321,9 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     notify("Suggestions unavailable: session messages could not sync.", "error")
   }
 
+  const requestFailure = (response: ServerResponse<unknown>, label: string) =>
+    new Error(response.error ?? `${label} failed (HTTP ${response.status})`)
+
   const fetchMessages = async (session: Session): Promise<GuiMessage[]> => {
     const response = await server.RequestAsync<unknown>(
       "GET",
@@ -295,8 +331,10 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       undefined,
       { server: session.serverId, directory: session.directory, timeout: REQUEST_TIMEOUT_SECONDS },
     )
+    if (!response.ok) throw requestFailure(response, "Session messages request")
     const data = payload<unknown>(response)
-    return Array.isArray(data) ? ([...data].reverse() as GuiMessage[]) : []
+    if (!Array.isArray(data)) throw new Error("Session messages response was not a list")
+    return [...data].reverse() as GuiMessage[]
   }
 
   const fetchAgentsAt = async (location: GuiLocation): Promise<unknown[]> => {
@@ -305,8 +343,10 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       directory: location.directory,
       timeout: REQUEST_TIMEOUT_SECONDS,
     })
+    if (!response.ok) throw requestFailure(response, "Agent request")
     const data = payload<unknown>(response)
-    return Array.isArray(data) ? data : []
+    if (!Array.isArray(data)) throw new Error("Agent response was not a list")
+    return data
   }
 
   const fetchModelsAt = async (location: GuiLocation, signal?: AbortSignal): Promise<ModelInfo[]> => {
@@ -316,8 +356,11 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       directory: location.directory,
       timeout: REQUEST_TIMEOUT_SECONDS,
     })
+    if (!response.ok) throw requestFailure(response, "Model request")
+    if (signal?.aborted) return []
     const data = payload<unknown>(response)
-    return Array.isArray(data) ? (data as ModelInfo[]) : []
+    if (!Array.isArray(data)) throw new Error("Model response was not a list")
+    return data as ModelInfo[]
   }
 
   const locationRef = (location: GuiLocation) => ({ directory: location.directory }) as never
@@ -353,6 +396,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
           id: input.model.id,
           ...(input.model.variant ? { variant: input.model.variant } : {}),
         },
+        directory: session.directory,
       },
       { server: session.serverId, directory: session.directory, timeout: RPC_TIMEOUT_SECONDS },
     )
@@ -391,29 +435,60 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     }
   }
 
-  const resolveDisabledPaths = async () => {
-    disabledPaths = opts.disabledPaths
-    if (latestRawDisabledPaths.length === 0) {
+  const resolveDisabledPaths = async (session: Session | null = currentSession()): Promise<void> => {
+    const request = ++pathRequest
+    const raw = latestRawDisabledPaths
+    const key = session ? sessionKey(session) : undefined
+    const sourceDirectory = session?.directory
+    pathDirectory = sourceDirectory
+    if (raw.length === 0) {
+      pathStatus = "resolved"
+      resolvedSessionKey = key
+      resolvedSourceDirectory = sourceDirectory
+      resolvedDirectoryDisabled = false
+      pathWarned = false
       syncGhost()
       return
     }
+    pathStatus = "pending"
+    resolvedSessionKey = undefined
+    resolvedSourceDirectory = undefined
+    resolvedDirectoryDisabled = true
+    syncGhost()
     try {
-      const response = await server.RpcAsync<{ output?: { paths?: unknown; invalid?: unknown } }>(
+      const response = await server.RpcAsync<{ output?: { paths?: unknown; invalid?: unknown; directory?: unknown; disabled?: unknown } }>(
         "ghost",
         "resolvePaths",
-        { paths: latestRawDisabledPaths },
-        { timeout: RPC_TIMEOUT_SECONDS },
+        { paths: raw, ...(sourceDirectory ? { directory: sourceDirectory } : {}) },
+        {
+          ...(session?.serverId ? { server: session.serverId } : {}),
+          ...(sourceDirectory ? { directory: sourceDirectory } : {}),
+          timeout: RPC_TIMEOUT_SECONDS,
+        },
       )
-      const body = response.ok
-        ? (response.json as { output?: { paths?: unknown }; data?: { paths?: unknown }; paths?: unknown } | undefined)
-        : undefined
+      if (request !== pathRequest || disposed) return
+      if (!response.ok) throw requestFailure(response, "Ghost resolvePaths")
+      const body = response.json as { output?: { paths?: unknown; directory?: unknown; disabled?: unknown }; data?: { paths?: unknown; directory?: unknown; disabled?: unknown }; paths?: unknown; directory?: unknown; disabled?: unknown } | undefined
       const output = body?.output ?? body?.data ?? body
-      if (output && Array.isArray(output.paths)) {
-        disabledPaths = output.paths.filter((value): value is string => typeof value === "string")
-        syncGhost()
+      if (!output || !Array.isArray(output.paths)) throw new Error("Ghost resolvePaths returned invalid paths")
+      if (sourceDirectory && typeof output.disabled !== "boolean") throw new Error("Ghost resolvePaths returned no directory state")
+      pathStatus = "resolved"
+      resolvedSessionKey = key
+      resolvedSourceDirectory = sourceDirectory
+      resolvedDirectoryDisabled = typeof output.disabled === "boolean" ? output.disabled : true
+      pathWarned = false
+      syncGhost()
+    } catch (error) {
+      if (request !== pathRequest || disposed) return
+      pathStatus = "failed"
+      resolvedSessionKey = key
+      resolvedSourceDirectory = sourceDirectory
+      resolvedDirectoryDisabled = true
+      if (!pathWarned) {
+        pathWarned = true
+        notify(`Suggestions disabled: disabledPaths could not be resolved (${errorDetail(error)}).`, "error")
       }
-    } catch {
-      // Keep the browser-safe paths when the server cannot resolve them.
+      syncGhost()
     }
   }
 
@@ -422,6 +497,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     const live = latestSession(session)
     if (signal.aborted || run !== prediction.runId || !canGenerate(live)) return
     const key = sessionKey(live)
+    pendingCompletions.delete(key)
     const result = await runSuggestion({
       sessionID: live.id,
       location: locationFor(live),
@@ -437,7 +513,10 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       loadMessages: () => fetchMessages(live),
       claimTurn: (messages) => turns.claim(key, messages),
       onNewTurn: () => {
-        if (suggestions.delete(key) && isCurrentKey(key)) syncGhost()
+        if (suggestion?.sessionKey === key) {
+          suggestion = undefined
+          if (isCurrentKey(key)) syncGhost()
+        }
       },
       onIneligible: () => cancelPredictionForKey(key),
       record: note,
@@ -445,9 +524,9 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       warnSync,
     })
     if (signal.aborted || run !== prediction.runId) return
-    if (result.suggestion) {
-      suggestions.set(key, { sessionKey: key, ...result.suggestion })
-      if (isCurrentKey(key)) syncGhost()
+    if (result.suggestion && isCurrentKey(key)) {
+      suggestion = { sessionKey: key, ...result.suggestion }
+      syncGhost()
     }
   }
 
@@ -487,12 +566,18 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     }, opts.idleDelayMs)
   }
 
+  const scheduleCompletion = (session: Session) => {
+    if (!canSchedule(session)) return
+    rememberPending(sessionKey(latestSession(session)))
+    schedulePrediction(session)
+  }
+
   const canAccept = (session: Session | null = currentSession()): boolean => {
     if (disposed || !stateStorage.get().enabled || !session) return false
     if (dialog?.AnyOpen()) return false
-    if (statusOf(session) !== "idle" || isReverted(session) || !composer.Active() || composer.Composing() || pickerOpen() || composer.Text() !== "") return false
-    const current = suggestions.get(sessionKey(session))
-    return !!current && current.sessionKey === sessionKey(session)
+    if (statusOf(session) !== "idle" || isReverted(session) || isDisabledSession(session) || !composer.Active() || composer.Composing() || pickerOpen() || composer.Text() !== "") return false
+    const current = suggestion
+    return !!current && current.sessionKey === sessionKey(session) && lastGhost === current.text
   }
 
   const accept = (requireFocus: boolean): boolean => {
@@ -519,22 +604,31 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
 
   const checkModels = async (signal: AbortSignal): Promise<string[]> => {
     await pathResolution
-    const session = currentSession()
-    if (!session) return ["Open a session before running /suggest doctor."]
-    if (isDisabledSession(session)) return ["Suggestions are disabled for this directory."]
-    const allowed = () => !disposed && isCurrentKey(sessionKey(session)) && !isDisabledSession(session)
+    const initial = currentSession()
+    if (!initial) return ["Open a session before running /suggest doctor."]
+    if (isDisabledSession(initial)) return ["Suggestions are disabled for this directory."]
+    const initialKey = sessionKey(initial)
+    const live = () => currentSession()
+    const stopped = () => {
+      const session = live()
+      if (!session || sessionKey(session) !== initialKey) return ["Suggestions are disabled for this directory."]
+      if (isDisabledSession(session)) return ["Suggestions are disabled for this directory."]
+      if (session.directory !== initial.directory || session.serverId !== initial.serverId) return ["Session changed during the model check."]
+      return []
+    }
+    const allowed = () => !disposed && stopped().length === 0
     return checkModelAvailability({
       opts,
       modelOverride: stateStorage.get().model,
-      location: locationFor(session),
-      session: sessionPromptInfo(session) as Parameters<typeof checkModelAvailability>[0]["session"],
-      client: clientFor(session) as unknown as Parameters<typeof checkModelAvailability>[0]["client"],
+      location: locationFor(initial),
+      session: sessionPromptInfo(initial) as Parameters<typeof checkModelAvailability>[0]["session"],
+      client: clientFor(initial) as unknown as Parameters<typeof checkModelAvailability>[0]["client"],
       catalog,
       missingModels,
       fallbacks,
       signal,
       allowed,
-      stop: () => (isDisabledSession(session) ? ["Suggestions are disabled for this directory."] : []),
+      stop: stopped,
     })
   }
 
@@ -608,21 +702,32 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     run: (input) => commands.run(input),
   })
 
-  const fetchReloadedOptions = async () => {
+  const fetchReloadedOptions = async (reschedule = true) => {
     try {
+      const session = currentSession()
+      if (!session) return
+      const request = ++optionsRequest
+      const key = sessionKey(session)
+      const directory = session.directory
       const response = await server.RpcAsync<{ output?: { options?: unknown }; data?: { options?: unknown }; options?: unknown }>(
         "ghost",
         "options",
         {},
-        { timeout: RPC_TIMEOUT_SECONDS },
+        {
+          server: session.serverId,
+          directory,
+          timeout: RPC_TIMEOUT_SECONDS,
+        },
       )
-      if (!response.ok) return
+      if (!response.ok || disposed || request !== optionsRequest) return
+      const live = currentSession()
+      if (!live || sessionKey(live) !== key || live.directory !== directory) return
       const body = response.json
       const output = body?.output ?? body?.data ?? body
       const raw = output && typeof output === "object" ? output.options : undefined
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return
       if (stableStringify(raw) === stableStringify(rawOptions)) return
-      applyOptions(raw as Readonly<Record<string, unknown>>)
+      applyOptions(raw as Readonly<Record<string, unknown>>, reschedule)
     } catch {
       // Keep the current options when the server cannot report them.
     }
@@ -630,42 +735,56 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
 
   const scheduleOptionsReload = () => {
     for (const timer of optionsReloadTimers) clearTimeout(timer)
+    optionsRequest++
     optionsReloadTimers = [
       setTimeout(() => void fetchReloadedOptions(), 100),
       setTimeout(() => void fetchReloadedOptions(), 700),
     ]
   }
 
-  const applyOptions = (raw: Readonly<Record<string, unknown>>) => {
+  const applyOptions = (raw: Readonly<Record<string, unknown>>, reschedule = true) => {
     const next = resolveOptions(raw, parseDisabledPaths)
     const acceptChanged = opts.acceptKeys.join("\0") !== next.acceptKeys.join("\0")
     Object.assign(opts, next)
     rawOptions = raw
     latestRawDisabledPaths = rawDisabledPaths(rawOptions)
     notifyOptionWarnings(raw)
+    resetWarning()
     catalog.clear()
     missingModels.clear()
     fallbacks.clear()
     turns.clear()
     cancelAllPredictions(true)
     if (acceptChanged) registerAcceptCommands()
-    pathResolution = resolveDisabledPaths()
     const session = currentSession()
-    if (session) schedulePrediction(session)
+    pathResolution = resolveDisabledPaths(session).then(() => {
+      if (reschedule && session && !disposed && isCurrentKey(sessionKey(session))) schedulePrediction(session)
+    })
   }
 
   const onExecutionStarted = (session: Session) => {
-    cancelPredictionForKey(sessionKey(session))
+    const key = sessionKey(session)
+    pendingCompletions.delete(key)
+    cancelPredictionForKey(key)
   }
 
   sessions.RoutedChanged.Connect(() => {
     commands.abortDoctor()
+    for (const timer of optionsReloadTimers) clearTimeout(timer)
+    optionsReloadTimers = []
+    optionsRequest++
+    cancelAllPredictions(true)
+    turns.clear()
     lastGhost = undefined
+    displayError = undefined
     try {
       composer.ClearGhostText()
     } catch {
       // The host may already have torn down the composer.
     }
+    const session = currentSession()
+    pathResolution = resolveDisabledPaths(session)
+    void fetchReloadedOptions(false)
     syncGhost()
   })
 
@@ -675,8 +794,13 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       cancelPredictionForKey(key)
       return
     }
-    schedulePrediction(session)
-    if (isCurrentKey(key)) syncGhost()
+    if (isCurrentKey(key)) {
+      if (latestRawDisabledPaths.length > 0 && pathDirectory !== session.directory) {
+        pathResolution = resolveDisabledPaths(session)
+      }
+      syncGhost()
+      if (pendingCompletions.has(key) && canSchedule(session)) schedulePrediction(session)
+    }
   })
 
   composer.TextChanged.Connect(() => syncGhost())
@@ -690,20 +814,15 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     if (action.type === "ignore") return
     const eventKey = event.serverId ? `${event.serverId}\n${sessionID}` : undefined
     if (action.type === "deleted") {
-      if (eventKey) {
-        revertState.delete(eventKey)
-        turns.clear(eventKey)
-        cancelPredictionForKey(eventKey)
-        suggestions.delete(eventKey)
-      } else {
+      const keys = eventKey ? [eventKey] : (() => {
         const session = findSession(sessionID, event.serverId)
-        if (session) {
-          const key = sessionKey(session)
-          revertState.delete(key)
-          turns.clear(key)
-          cancelPredictionForKey(key)
-          suggestions.delete(key)
-        }
+        return session ? [sessionKey(session)] : []
+      })()
+      for (const key of keys) {
+        revertState.delete(key)
+        pendingCompletions.delete(key)
+        turns.clear(key)
+        cancelPredictionForKey(key)
       }
       return
     }
@@ -711,23 +830,30 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     if (!session) return
     const key = sessionKey(session)
     if (action.type === "cancel") {
-      if (event.type === "session.execution.started") revertState.set(key, false)
-      onExecutionStarted(session)
+      if (event.type === "session.execution.started") setRevertState(key, false)
+      if (event.type === "session.compaction.started") {
+        onExecutionStarted(session)
+        turns.clear(key)
+      } else onExecutionStarted(session)
     } else if (action.type === "revert") {
-      revertState.set(key, true)
+      setRevertState(key, true)
+      pendingCompletions.delete(key)
       turns.clear(key)
       cancelPredictionForKey(key)
     } else if (action.type === "revert-cleared") {
-      revertState.set(key, false)
-      schedulePrediction(session)
-    } else if (action.type === "schedule") schedulePrediction(session)
+      setRevertState(key, false)
+      if (isCurrentKey(key)) scheduleCompletion(session)
+    } else if (action.type === "schedule") {
+      if (isCurrentKey(key)) scheduleCompletion(session)
+    }
   })
 
   server.OnEvent<unknown>("config.", { server: "*" }).Connect((event) => {
-    if (event.type === "config.updated") scheduleOptionsReload()
+    const session = currentSession()
+    if (event.type === "config.updated" && (!event.serverId || !session || event.serverId === session.serverId)) scheduleOptionsReload()
   })
 
-  pathResolution = resolveDisabledPaths()
+  pathResolution = resolveDisabledPaths(currentSession())
   if (storeValue?.Changed) {
     storeValue.Changed.Connect(() => {
       if (!stateStorage.get().enabled) cancelAllPredictions(true)
@@ -740,11 +866,14 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     disposed = true
     for (const timer of optionsReloadTimers) clearTimeout(timer)
     optionsReloadTimers = []
+    optionsRequest++
+    pendingCompletions.clear()
     commands.abortDoctor()
     turns.clear()
+    pathRequest++
     for (const key of [...predictions.keys()]) interruptPrediction(key)
     predictions.clear()
-    suggestions.clear()
+    suggestion = undefined
     revertState.clear()
     if (lastGhost !== undefined) {
       lastGhost = undefined

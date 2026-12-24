@@ -31,6 +31,7 @@ function sandbox(options: { cli?: (configDir: string) => unknown | null; tui?: (
   chmodSync(opencode, 0o755)
 
   const cliPath = join(configDir, "cli.json")
+  const openPath = join(configDir, "opencode.json")
   const tuiPath = join(configDir, "tui.json")
   const initialCli = options.cli?.(configDir) ?? null
   const initialTui = options.tui?.(configDir) ?? null
@@ -52,8 +53,10 @@ function sandbox(options: { cli?: (configDir: string) => unknown | null; tui?: (
     configDir,
     home,
     rawCli: () => readFileSync(cliPath, "utf8"),
+    rawOpen: () => readFileSync(openPath, "utf8"),
     rawTui: () => readFileSync(tuiPath, "utf8"),
     readCli: () => JSON.parse(readFileSync(cliPath, "utf8")),
+    readOpen: () => JSON.parse(readFileSync(openPath, "utf8")),
     readTui: () => JSON.parse(readFileSync(tuiPath, "utf8")),
     tuiExists: () => existsSync(tuiPath),
   }
@@ -300,5 +303,75 @@ describe("install.sh cli.json registration", () => {
     const cliContent = JSON.parse(readFileSync(join(explicitDir, "cli.json"), "utf8"))
     expect(specs(cliContent)).toHaveLength(1)
     expect(specs(cliContent)[0]).toBe(`${explicitDir}/plugins/opencode-ghost`)
+  })
+
+  test("installs package layout resolvable for server, TUI and Desktop GUI in both configs", () => {
+    const run = sandbox({})
+    expect(run.result.exitCode).toBe(0)
+    const entry = join(run.configDir, "plugins/opencode-ghost")
+    for (const file of ["package.json", "src/index.ts", "src/tui.tsx", "gui/plugin.toml", "gui/index.js"]) {
+      expect(existsSync(join(entry, file))).toBe(true)
+    }
+    const pkg = JSON.parse(readFileSync(join(entry, "package.json"), "utf8"))
+    expect(pkg.exports).toEqual({ ".": "./src/index.ts", "./tui": "./src/tui.tsx", "./gui-experimental": "./gui/plugin.toml" })
+    expect(specs(run.readCli())).toEqual([entry])
+    expect(specs(run.readOpen())).toEqual([entry])
+  })
+
+  test("preserves opencode.json options and unrelated plugins while creating cli registration", () => {
+    const run = sandbox({
+      before: (dir) => writeFileSync(join(dir, "opencode.json"), JSON.stringify({
+        plugins: [{ package: "opencode-ghost", options: { model: "stub/small", apiKey: "removed" } }, "other"],
+      })),
+    })
+    expect(run.result.exitCode).toBe(0)
+    expect(run.readOpen()).toEqual({
+      plugins: [{ package: join(run.configDir, "plugins/opencode-ghost"), options: { model: "stub/small" } }, "other"],
+    })
+    expect(run.readCli()).toEqual({
+      plugins: [{ package: join(run.configDir, "plugins/opencode-ghost"), options: { model: "stub/small" } }],
+    })
+  })
+
+  test("does not mutate old installation or cli when opencode.json write fails", () => {
+    const rawTui = '{"plugin":["opencode-ghost"]}'
+    const run = sandbox({
+      cli: () => ({ plugins: ["other"] }),
+      tuiRaw: rawTui,
+      before: (dir) => {
+        markInstallation(dir)
+        symlinkSync(join(dir, "missing/opencode.json"), join(dir, "opencode.json"))
+      },
+    })
+    expect(run.result.exitCode).not.toBe(0)
+    expect(run.rawTui()).toBe(rawTui)
+    expect(run.readCli().plugins).toEqual(["other"])
+    expectInstallationUnchanged(run.configDir)
+  })
+
+  test("normalizes object registrations whose only options were removed", () => {
+    const run = sandbox({
+      cli: () => ({ plugins: [{ package: "opencode-ghost", options: { apiKey: "removed", endpoint: "removed" } }] }),
+    })
+    expect(run.result.exitCode).toBe(0)
+    expect(run.readCli().plugins).toEqual([join(run.configDir, "plugins/opencode-ghost")])
+  })
+
+  test("leaves no plugin directories when a fresh target write fails", () => {
+    const root = mkdtempSync(join(tmpdir(), "ghost-fresh-fail-"))
+    roots.push(root)
+    const configDir = join(root, "opencode")
+    mkdirSync(configDir, { recursive: true })
+    symlinkSync(join(configDir, "missing/opencode.json"), join(configDir, "opencode.json"))
+    const result = Bun.spawnSync(["bash", join(repoDir, "install.sh"), configDir], {
+      cwd: repoDir,
+      env: { ...process.env, HOME: root, PATH: process.env.PATH },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(result.exitCode).not.toBe(0)
+    expect(existsSync(join(configDir, "plugins/opencode-ghost"))).toBe(false)
+    expect(existsSync(join(configDir, "plugins"))).toBe(false)
+    expect(existsSync(join(configDir, "cli.json"))).toBe(false)
   })
 })

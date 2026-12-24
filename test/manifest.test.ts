@@ -15,6 +15,7 @@ test("publishes one package with TUI, server RPC and Desktop GUI exports", () =>
   expect(pkg.exports["./gui-experimental"]).toBe("./gui/plugin.toml")
   expect(pkg.files).toContain("src")
   expect(pkg.files).toContain("gui")
+  expect(pkg.files).toContain("!gui/controller.test.ts")
   for (const path of Object.values(pkg.exports) as string[]) expect(existsSync(resolve(root, path))).toBe(true)
 })
 
@@ -29,4 +30,13 @@ test("declares OpenTUI versions the bundled OpenCode plugin accepts", () => {
     const installed = read(`node_modules/${name}/package.json`).version
     expect(Bun.semver.satisfies(installed, range)).toBe(true)
   }
+})
+
+test("Desktop manifest version and contract match the package", () => {
+  const pkg = read("package.json")
+  const manifest = readFileSync(resolve(root, "gui/plugin.toml"), "utf8")
+  const version = /^version = "(.*)"$/m.exec(manifest)?.[1]
+  expect(version).toBe(pkg.version)
+  expect(manifest).toContain('contract = "1.22"')
+  expect(manifest).toContain('entry = "index.js"')
 })

@@ -1,5 +1,7 @@
-// Browser-safe path matching for the Desktop GUI bundle. TUI keeps Node's
-// realpath-based canonicalization in paths.ts.
+// Browser-safe path syntax validation for Desktop option warnings. Actual
+// disabled-path matching is canonicalized and enforced by the server.
+
+const MAX_DISABLED_PATHS = 256
 
 function normalizePath(path: string): string {
   const withSlashes = path.trim().replaceAll("\\", "/")
@@ -22,20 +24,6 @@ function normalizePath(path: string): string {
   return body || "."
 }
 
-const comparable = (path: string) => normalizePath(path).toLowerCase()
-
-function isAbsolutePath(path: string): boolean {
-  return path.startsWith("/") || /^[a-zA-Z]:\//.test(path)
-}
-
-function relativePath(from: string, to: string): string | undefined {
-  const a = comparable(from)
-  const b = comparable(to)
-  if (a === b) return ""
-  const prefix = a.endsWith("/") ? a : `${a}/`
-  return b.startsWith(prefix) ? b.slice(prefix.length) : undefined
-}
-
 export function parseDisabledPaths(value: unknown): { paths: string[]; invalid: string[] } {
   if (value === undefined) return { paths: [], invalid: [] }
   if (!Array.isArray(value)) return { paths: [], invalid: ["expected an array"] }
@@ -53,23 +41,13 @@ export function parseDisabledPaths(value: unknown): { paths: string[]; invalid: 
       continue
     }
     const normalized = normalizePath(trimmed)
-    const key = comparable(normalized)
-    if (seen.has(key)) continue
-    seen.add(key)
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    if (paths.length >= MAX_DISABLED_PATHS) {
+      invalid.push(`disabledPaths[${index}] (limit ${MAX_DISABLED_PATHS})`)
+      continue
+    }
     paths.push(normalized)
   }
   return { paths, invalid }
-}
-
-export function normalizeDisabledPaths(value: unknown): string[] {
-  return parseDisabledPaths(value).paths
-}
-
-export function isDisabledDirectory(directory: string | undefined, disabledPaths: readonly string[]): boolean {
-  if (disabledPaths.length === 0) return false
-  if (!directory) return true
-  return disabledPaths.some((disabled) => {
-    if (!isAbsolutePath(disabled)) return relativePath(disabled, directory) !== undefined
-    return relativePath(disabled, directory) !== undefined
-  })
 }
