@@ -3,7 +3,7 @@ import { parseSuggestCommand, suggestionModel } from "../src/options"
 import type { AgentInfo, ModelInfo } from "@opencode/client"
 import { NO_SMALL_MODEL, catalogLists, createCatalog, resolveExplicitModel, resolveSmallModel, selectSmallModel, type SmallModelClient } from "../src/text"
 import { generateSuggestion } from "../src/stateless"
-import { createLifecycle } from "../src/lifecycle"
+import { createSessionLifecycle } from "../src/lifecycle"
 
 test("slash arguments are raw argument text, not a full slash command", () => {
   expect(parseSuggestCommand(undefined)).toEqual({ type: "toggle" })
@@ -192,7 +192,7 @@ test("no small model warns once and never reaches native generation", async () =
   const { api } = client([], [model({ family: "main" })])
   let requests = 0
   const warnings: string[] = []
-  const lifecycle = createLifecycle(0, () => true, async (_id, current) => {
+  const lifecycle = createSessionLifecycle(0, () => true, async (_id, current) => {
     try {
       const selected = await resolveSmallModel(api, location, current)
       await generateSuggestion({ generate: { text: async () => { requests++; return {} } } }, "prompt", selected, current)

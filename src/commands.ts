@@ -23,7 +23,7 @@ export type SuggestCommandRuntime = {
   displayLog: Diagnostics
   location: () => unknown
   live: () => string
-  toast: (message: string, variant?: "warning", title?: string) => void
+  toast: (message: string, variant?: "warning") => void
   alert: (title: string, message: string) => Promise<void> | void
   clearSuggestion: () => void
   onEnabled: () => void
@@ -68,7 +68,7 @@ export function createSuggestCommands(runtime: SuggestCommandRuntime) {
       abortDoctor()
       const controller = new AbortController()
       doctorController = controller
-      runtime.toast("Checking suggestion models...", undefined, "Ghost")
+      runtime.toast("Checking suggestion models...")
       let lines: string[]
       try {
         lines = await runtime.doctor(controller.signal)

@@ -7,6 +7,7 @@ import { runGenerationPipeline } from "./pipeline"
 import { createMissingModels, TimeoutError, withTimeout, type GenerateClient } from "./stateless"
 import {
   catalogLists,
+  graphemeLength,
   interpretReply,
   isNoSmallModel,
   resolveExplicitModel,
@@ -15,7 +16,7 @@ import {
   type SmallModelClient,
   type SuggestionModel,
 } from "./text"
-import { buildTranscript, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
+import { buildTranscript, lastTurnKey, lastUserText, suggestionPrompt, type TranscriptMessage } from "./transcript"
 
 export const LOOKUP_TIMEOUT_MS = 5000
 
@@ -34,12 +35,14 @@ export type RunSuggestionOptions = {
   signal: AbortSignal
   allowed: () => boolean
   loadMessages: () => Promise<readonly TranscriptMessage[]>
+  claimTurn?: (messages: readonly TranscriptMessage[]) => boolean
   lookupTimeoutMs?: number
   retryDelays?: readonly number[]
   record: (entry: Omit<DiagnosticEntry, "at">) => void
   warnGeneration: (error: unknown) => void
   warnSync: () => void
   onIneligible?: () => void
+  onNewTurn?: () => void
 }
 
 export type SuggestionGenerationResult = {
@@ -61,10 +64,12 @@ export async function runSuggestion(options: RunSuggestionOptions): Promise<Sugg
     signal,
     allowed,
     loadMessages,
+    claimTurn,
     record,
     warnGeneration,
     warnSync,
     onIneligible,
+    onNewTurn,
   } = options
   if (!allowed()) return {}
 
@@ -89,6 +94,12 @@ export async function runSuggestion(options: RunSuggestionOptions): Promise<Sugg
       stages: { ...stages },
     })
 
+  const ineligible = () => {
+    onIneligible?.()
+    if (!signal.aborted) noteGeneration({ outcome: "aborted", ...(model ? { model: modelLabel(model) } : {}) })
+    return {}
+  }
+
   let model: SuggestionModel | undefined
   let failure: unknown
   let syncing = true
@@ -96,10 +107,10 @@ export async function runSuggestion(options: RunSuggestionOptions): Promise<Sugg
     const messages = await measure("syncMs", loadMessages)
     syncing = false
     if (signal.aborted) return {}
-    if (!allowed()) {
-      onIneligible?.()
-      return {}
-    }
+    if (!allowed()) return ineligible()
+    if (claimTurn && !claimTurn(messages)) return {}
+    onNewTurn?.()
+
     const transcript = buildTranscript(messages, opts.recentMessages)
     if (!transcript) return {}
 
@@ -108,19 +119,16 @@ export async function runSuggestion(options: RunSuggestionOptions): Promise<Sugg
       ? resolveExplicitModel(client, location, current, explicit, catalog)
       : resolveSmallModel(client, location, current, session, catalog), signal, options.lookupTimeoutMs ?? LOOKUP_TIMEOUT_MS).catch((error) => {
       const timedOut = error instanceof TimeoutError
-      if (signal.aborted || !timedOut && !isNoSmallModel(error)) throw error
-      if (!explicit && !opts.fallbackModels.length) throw error
+      if (signal.aborted || (!timedOut && !isNoSmallModel(error))) throw error
+      if (!explicit && opts.fallbackModels.length === 0) throw error
       if (timedOut) skips.push("primary model lookup timed out")
       if (!explicit) return undefined
       const { literalID: _, ...spec } = explicit
       return spec
     }))
     if (signal.aborted) return {}
-    if (!allowed()) {
-      onIneligible?.()
-      return {}
-    }
-    if (!model && !opts.fallbackModels.length) {
+    if (!allowed()) return ineligible()
+    if (!model && opts.fallbackModels.length === 0) {
       noteGeneration({ outcome: "unavailable", detail: "model catalog is empty" })
       return {}
     }
@@ -147,25 +155,25 @@ export async function runSuggestion(options: RunSuggestionOptions): Promise<Sugg
     model = result.model ?? primary
     if (signal.aborted) return {}
     if (failure) warnGeneration(failure)
-    const label = model ? modelLabel(model) : undefined
-    const raw = result.raw
     if (failure) {
       const modelError = failure instanceof SuggestionModelError ? failure : undefined
       noteGeneration({
         outcome: modelError && modelError.kind !== "unavailable" ? "unavailable" : "error",
-        ...(label ? { model: label } : {}),
+        ...(model ? { model: modelLabel(model) } : {}),
         detail: errorDetail(modelError ? modelError.cause : failure),
       })
       return {}
     }
     if (!model) return {}
-    if (!allowed()) {
-      onIneligible?.()
+    if (!allowed()) return ineligible()
+
+    const { text, ...outcome } = interpretReply(result.raw, lastUserText(messages), opts.maxChars)
+    if (!allowed()) return ineligible()
+    if (!text) {
+      noteGeneration({ ...outcome, model: modelLabel(model) })
       return {}
     }
-    const { text, ...outcome } = interpretReply(raw, lastUserText(messages), opts.maxChars)
-    noteGeneration({ ...outcome, model: label })
-    if (!text) return {}
+    noteGeneration({ ...outcome, model: modelLabel(model), chars: graphemeLength(text) })
     return { suggestion: { sessionID, text, model: modelLabel(model) } }
   } catch (error) {
     if (signal.aborted) return {}
@@ -181,3 +189,5 @@ export async function runSuggestion(options: RunSuggestionOptions): Promise<Sugg
     if (signal.aborted) noteGeneration({ outcome: "aborted", ...(model ? { model: modelLabel(model) } : {}) })
   }
 }
+
+export { lastTurnKey }
