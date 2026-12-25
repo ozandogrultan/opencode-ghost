@@ -4,9 +4,10 @@ import { isAbsolute, relative, resolve, sep } from "node:path"
 
 const CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32"
 const CANONICAL_CACHE_LIMIT = 64
+const MAX_DISABLED_PATHS = 256
 const canonicalCache = new Map<string, string>()
 
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   const resolved = resolve(path)
   const cached = canonicalCache.get(resolved)
   if (cached !== undefined) return cached
@@ -46,6 +47,10 @@ export function parseDisabledPaths(value: unknown): { paths: string[]; invalid: 
     const key = comparable(canonical)
     if (seen.has(key)) continue
     seen.add(key)
+    if (paths.length >= MAX_DISABLED_PATHS) {
+      invalid.push(`disabledPaths[${index}] (limit ${MAX_DISABLED_PATHS})`)
+      continue
+    }
     paths.push(canonical)
   }
   return { paths, invalid }

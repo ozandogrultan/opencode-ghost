@@ -80,9 +80,20 @@ describe("resolveOptions", () => {
       expect(nonInt.maxChars).toBe(120)
       expect(nonInt.recentMessages).toBe(10)
     }
-    for (const bad of [Infinity, -Infinity, NaN]) {
+    for (const bad of [Infinity, -Infinity, NaN, 2_147_483_648]) {
       expect(resolveOptions({ idleDelayMs: bad }).idleDelayMs).toBe(500)
     }
+    expect(resolveOptions({ maxChars: 10_001, recentMessages: 1_001 })).toMatchObject({ maxChars: 120, recentMessages: 10 })
+    expect(resolveOptions({ maxChars: 10_000, recentMessages: 1_000, idleDelayMs: 2_147_483_647 })).toMatchObject({
+      maxChars: 10_000,
+      recentMessages: 1_000,
+      idleDelayMs: 2_147_483_647,
+    })
+    const capped = resolveOptions({ disabledPaths: Array.from({ length: 257 }, (_, index) => `/path-${index}`) })
+    expect(capped.disabledPaths).toHaveLength(256)
+    const unique = Array.from({ length: 256 }, (_, index) => `/path-${index}`)
+    expect(invalidDisabledPaths({ disabledPaths: [...unique, unique[0]] })).toEqual([])
+    expect(resolveOptions({ disabledPaths: [...unique, unique[0]] }).disabledPaths).toHaveLength(256)
   })
 })
 

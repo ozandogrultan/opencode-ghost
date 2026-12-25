@@ -3,7 +3,7 @@ import { BoxRenderable, RGBA, StyledText, TextareaRenderable, TextRenderable, di
 import { createTestRenderer } from "@opentui/core/testing"
 import { composerAction, isEligibleComposer, isEmptyComposer } from "../src/composer"
 import { createInlinePlaceholder, dimPlaceholderColor } from "../src/placeholder"
-import { createLifecycle } from "../src/lifecycle"
+import { createSessionLifecycle } from "../src/lifecycle"
 import { generateSuggestion } from "../src/stateless"
 
 const muted = RGBA.fromHex("#777777")
@@ -249,7 +249,7 @@ test("typing then deleting restores the original ghost without another generatio
     let calls = 0
     let sessionID = "first"
     const client = { generate: { text: async () => { calls++; return { text: "Original suggestion" } } } }
-    const lifecycle = createLifecycle(0, (id) => id === sessionID, async (id, signal) => {
+    const lifecycle = createSessionLifecycle(0, (id) => id === sessionID, async (id, signal) => {
       const text = await generateSuggestion(client, "Prompt", { providerID: "fake", modelID: "small" }, signal)
       if (text && !signal.aborted) suggestion = { sessionID: id, text }
     }, () => { inline.clear(); suggestion = undefined })
@@ -258,7 +258,6 @@ test("typing then deleting restores the original ghost without another generatio
       await lifecycle.run(sessionID)
       sync()
       expect(inline.visible(editor, "Original suggestion")).toBe(true)
-      lifecycle.interrupt()
       inline.clear()
       editor.insertText("Temporary input")
       sync()
