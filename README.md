@@ -40,12 +40,10 @@ opencode ([details](#install)).
   including when unfocused. With the composer focused, `Tab` or `→` inserts it
   as editable text; Enter does not accept
   or submit the ghost. Acceptance never replaces a draft or touches the clipboard.
-- **Hides as you type.** Typing and pasting hide the preview while pending
-  generation continues in the background. Emptying the composer shows the
-  finished suggestion without another API call, including after accepting it,
-  deleting the accepted text, or undoing in the composer; focus changes also
-  reuse it. Navigation keys leave it intact. A new execution, session switch,
-  disabling or unload cancels pending work.
+- **Hides as you type.** Typing and pasting abort pending generation and hide
+  the preview. Emptying the composer restores the same completed suggestion
+  without another API call; focus changes also reuse it. Navigation keys leave
+  it intact. Accepting clears the suggestion.
 - **`/suggest` controls it.** Toggle suggestions, set a runtime model override,
   run a minimal model check, reset retry state, or inspect live state and
   diagnostics; settings persist via the plugin's storage.
@@ -109,9 +107,12 @@ Node and Bun: it builds the Desktop bundle and copies the package layout into
 `tui.json` or `tui.jsonc` registration (and its options) if one is found.
 Removed options (`apiKey`, `endpoint`, `internalSessionMarkerDir`, `argHints`)
 are stripped from Ghost registrations. Other configuration is preserved.
-The installer accepts JSON objects only; JSONC or invalid configuration is
-left intact along with the installed sources and requires manual registration
-using the snippets below. An unrelated, unparseable legacy TUI config is skipped.
+The installer accepts JSON objects only. An unparseable `cli.json` or Ghost
+legacy TUI config aborts before writing. If `opencode.json` cannot be parsed,
+or only `opencode.jsonc` exists, the installer still installs for TUI and
+registers `cli.json`, then skips Desktop registration with a warning and leaves
+the Desktop config untouched for manual registration using the snippets below.
+An unrelated, unparseable legacy TUI config is skipped.
 Node is required for the installer; automatic config discovery also requires
 `opencode` on `PATH`.
 
@@ -323,16 +324,18 @@ with a warning.
 ## How it works
 
 - Listens for `session.execution.succeeded` (plus explicit compaction/revert
-  recovery events; not failed, interrupted, idle or duplicate status events),
-  debounces, and builds a short transcript from the visible session's recent
+  recovery events, including `session.compaction.failed`; not failed or
+  interrupted executions, idle events or duplicate status events), debounces,
+  and builds a short transcript from the visible session's recent
   messages. It adds the names of tools used since
   your last message and whether each one's latest call failed, never their input or output.
   Shell commands run inside Code Mode usually show only that they ran, because OpenCode
   does not record their exit code there; so does a command that exits 1 without output,
   like `grep` finding nothing.
 - Generates the suggestion statelessly through OpenCode's `generate.text` API —
-  no session is created, and the call is cancelled if a new execution starts,
-  the session is left, suggestions are disabled, or the plugin unloads.
+  no session is created, and the call is cancelled if typing or pasting occurs,
+  a new execution or compaction starts, the session is left, suggestions are
+  disabled, model options change, or the plugin unloads.
 - A zero-size prompt-footer marker identifies the normal composer through the
   public renderer tree. The textarea's public placeholder setter displays the
   suggestion without changing its buffer, caret, history or undo state.
@@ -340,16 +343,15 @@ with a warning.
   ownership. Host hint/color updates are retained while the ghost is visible;
   dismissal restores only values still owned by Ghost, including rich hints.
 - Accepting uses the composer editor's `insertText` directly, without submitting.
-- Typing and pasting only hide the preview; pending generation finishes and
-  appears when the composer is empty. Leaving the session, a new execution,
+- Typing, pasting, leaving the session, a new execution, compaction start,
   disabling, model changes and unloading cancel pending generation. Only the
   visible session generates, after a completed turn. Duplicate completion
   events do not generate again; background and subagent sessions do not call
   the model.
 - Retains only one suggestion, bounded by `maxChars`, for the visible session.
-  Accepting inserts it without discarding it, so emptying the composer (by
-  deleting or undoing the accepted text) shows the same ghost again. A new turn,
-  session change, disabling, model change and unload discard it.
+  Typing/pasting hides the preview without discarding a completed suggestion;
+  emptying the composer restores it without generation. Acceptance, a new turn,
+  session changes, disabling, model changes and unloading discard it.
 
 ## Debugging
 

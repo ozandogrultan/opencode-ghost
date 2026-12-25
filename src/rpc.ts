@@ -4,8 +4,10 @@ export type GhostGenerateInput = {
   prompt: string
   model: { providerID: string; id: string; variant?: string }
   directory: string
+  requestID?: string
 }
 
+export type GhostCancelInput = { requestID: string; directory: string }
 export type GhostResolvePathsInput = { paths: string[]; directory?: string }
 export type GhostResolvePathsOutput = { paths: string[]; invalid: string[]; directory?: string; disabled?: boolean }
 export type GhostOptionsOutput = { options: Record<string, unknown> }
@@ -25,6 +27,7 @@ export const GhostGenerateInputSchema = {
       additionalProperties: false,
     },
     directory: { type: "string" },
+    requestID: { type: "string" },
   },
   required: ["prompt", "model", "directory"],
   additionalProperties: false,
@@ -39,6 +42,42 @@ export const GhostRpc = Rpc.define({
         type: "object",
         properties: { text: { type: "string" } },
         required: ["text"],
+        additionalProperties: false,
+      },
+      errors: {
+        generation_failed: {
+          type: "object",
+          properties: {
+            message: { type: "string" },
+            tag: { type: "string" },
+            name: { type: "string" },
+            code: { type: "string" },
+            type: { type: "string" },
+            reason: { type: "string" },
+            status: { type: "number" },
+            statusCode: { type: "number" },
+            retryAfterMs: { type: "number" },
+            retryAfter: { type: "string" },
+          },
+          required: ["message"],
+          additionalProperties: false,
+        },
+      },
+    },
+    cancel: {
+      input: {
+        type: "object",
+        properties: {
+          requestID: { type: "string" },
+          directory: { type: "string" },
+        },
+        required: ["requestID", "directory"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { cancelled: { type: "boolean" } },
+        required: ["cancelled"],
         additionalProperties: false,
       },
     },
@@ -83,6 +122,12 @@ export const GhostRpc = Rpc.define({
   events: {},
 })
 
+export function isGhostCancelInput(value: unknown): value is GhostCancelInput {
+  if (!value || typeof value !== "object") return false
+  const input = value as Record<string, unknown>
+  return typeof input.requestID === "string" && typeof input.directory === "string"
+}
+
 export function isGhostResolvePathsInput(value: unknown): value is GhostResolvePathsInput {
   if (!value || typeof value !== "object") return false
   const input = value as Record<string, unknown>
@@ -102,6 +147,7 @@ export function isGhostGenerateInput(value: unknown): value is GhostGenerateInpu
   return (
     typeof modelRecord.providerID === "string" &&
     typeof modelRecord.id === "string" &&
-    (modelRecord.variant === undefined || typeof modelRecord.variant === "string")
+    (modelRecord.variant === undefined || typeof modelRecord.variant === "string") &&
+    (input.requestID === undefined || typeof input.requestID === "string")
   )
 }

@@ -9,13 +9,12 @@ test("shared session event policy maps cancel, schedule and delete events", () =
     expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "revert" })
   }
   expect(sessionEventAction("session.revert.cleared", { sessionID: "s1" })).toEqual({ type: "revert-cleared" })
-  for (const type of ["session.execution.succeeded", "session.compaction.ended"]) {
+  for (const type of ["session.execution.succeeded", "session.compaction.ended", "session.compaction.failed"]) {
     expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "schedule" })
   }
   for (const type of [
     "session.execution.failed",
     "session.execution.interrupted",
-    "session.compaction.failed",
     "session.idle",
   ]) {
     expect(sessionEventAction(type, { sessionID: "s1" })).toEqual({ type: "ignore" })

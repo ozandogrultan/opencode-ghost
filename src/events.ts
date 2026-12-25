@@ -54,6 +54,7 @@ export function sessionEventAction(type: string, data: unknown): SessionEventAct
       return { type: "deleted" }
     case "session.execution.succeeded":
     case "session.compaction.ended":
+    case "session.compaction.failed":
       return { type: "schedule" }
     case "session.status": {
       const status = eventStatusType(data)

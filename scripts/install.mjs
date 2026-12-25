@@ -15,22 +15,29 @@ for (const file of ["package.json", ...guiFiles.map((name) => `gui/${name}`)]) {
 }
 const packageJson = fs.readFileSync(path.join(repoRoot, "package.json"))
 
-const readConfig = (file, key, entry, legacy = false) => {
-  if (!fs.existsSync(file)) return {}
-  const raw = fs.readFileSync(file, "utf8")
+const parseConfig = (file, key) => {
+  if (!fs.existsSync(file)) return { config: {} }
+  let raw
   try {
+    raw = fs.readFileSync(file, "utf8")
     const config = JSON.parse(raw)
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error()
     if (key in config && !Array.isArray(config[key])) throw new Error()
-    return config
+    return { config }
   } catch {
-    if (legacy && !raw.includes("opencode-ghost")) {
-      console.error(`Warning: skipping unrelated legacy config ${file}; cannot parse it as JSON`)
-      return {}
-    }
-    console.error(`Cannot safely parse ${file} as a JSON object; no files were changed. For JSONC, register manually: "plugins": ["${entry}"]`)
-    process.exit(1)
+    return { error: `Cannot safely parse ${file} as a JSON object`, raw }
   }
+}
+
+const readConfig = (file, key, entry, legacy = false) => {
+  const parsed = parseConfig(file, key)
+  if (!parsed.error) return parsed.config
+  if (legacy && parsed.raw !== undefined && !parsed.raw.includes("opencode-ghost")) {
+    console.error(`Warning: skipping unrelated legacy config ${file}; cannot parse it as JSON`)
+    return {}
+  }
+  console.error(`${parsed.error}; no files were changed. For JSONC, register manually: "plugins": ["${entry}"]`)
+  process.exit(1)
 }
 
 const cleanOptions = (options) => {
@@ -46,6 +53,7 @@ const plans = targetDirs.map((configDir) => {
   const entry = path.resolve(destination)
   const cliFile = path.join(configDir, "cli.json")
   const opencodeFile = path.join(configDir, "opencode.json")
+  const opencodeJsoncFile = path.join(configDir, "opencode.jsonc")
   const tuiFile = path.join(configDir, "tui.json")
   const resolvesTo = (spec) => {
     if (typeof spec !== "string") return false
@@ -70,7 +78,15 @@ const plans = targetDirs.map((configDir) => {
   }
 
   const cli = readConfig(cliFile, "plugins", entry)
-  const opencode = readConfig(opencodeFile, "plugins", entry)
+  let opencode = {}
+  let desktopSkip
+  if (!fs.existsSync(opencodeFile) && fs.existsSync(opencodeJsoncFile)) {
+    desktopSkip = `found ${opencodeJsoncFile} without opencode.json; register manually in opencode.jsonc`
+  } else {
+    const parsedOpencode = parseConfig(opencodeFile, "plugins")
+    if (parsedOpencode.error) desktopSkip = `${parsedOpencode.error}; Desktop registration skipped`
+    else opencode = parsedOpencode.config
+  }
   const legacyConfigs = [tuiFile, `${tuiFile}c`].map((file) => ({ file, config: readConfig(file, "plugin", entry, true) }))
 
   let carriedOptions
@@ -130,8 +146,8 @@ const plans = targetDirs.map((configDir) => {
     entry,
     cliFile,
     cli: normalize(cli),
-    opencodeFile,
-    opencode: normalize(opencode),
+    desktop: desktopSkip ? undefined : { file: opencodeFile, config: normalize(opencode) },
+    desktopSkip,
     migrated,
   }
 })
@@ -175,6 +191,7 @@ const prepareWrite = (requested, data) => {
 
 const json = (config) => JSON.stringify(config, null, 2) + "\n"
 const preparedWrites = []
+const preparedDesktopWrites = []
 const createdDirs = []
 const ensureDir = (dir) => {
   const missing = []
@@ -188,40 +205,58 @@ const ensureDir = (dir) => {
     createdDirs.push(item)
   }
 }
+const errorMessage = (error) => (error instanceof Error ? error.message : String(error))
 
 try {
   for (const { entry } of plans) {
     ensureDir(path.join(entry, "src"))
     ensureDir(path.join(entry, "gui"))
   }
-  for (const { entry, cliFile, cli, opencodeFile, opencode, migrated } of plans) {
-    for (const name of sourceFiles) preparedWrites.push(prepareWrite(path.join(entry, "src", name), fs.readFileSync(path.join(repoSrc, name))))
-    for (const name of guiFiles) preparedWrites.push(prepareWrite(path.join(entry, "gui", name), fs.readFileSync(path.join(repoRoot, "gui", name))))
-    preparedWrites.push(prepareWrite(path.join(entry, "package.json"), packageJson))
-    preparedWrites.push(prepareWrite(cliFile, json(cli)))
-    for (const { file, config } of migrated) preparedWrites.push(prepareWrite(file, json(config)))
-    preparedWrites.push(prepareWrite(opencodeFile, json(opencode)))
+  for (const plan of plans) {
+    for (const name of sourceFiles) preparedWrites.push(prepareWrite(path.join(plan.entry, "src", name), fs.readFileSync(path.join(repoSrc, name))))
+    for (const name of guiFiles) preparedWrites.push(prepareWrite(path.join(plan.entry, "gui", name), fs.readFileSync(path.join(repoRoot, "gui", name))))
+    preparedWrites.push(prepareWrite(path.join(plan.entry, "package.json"), packageJson))
+    preparedWrites.push(prepareWrite(plan.cliFile, json(plan.cli)))
+    for (const { file, config } of plan.migrated) preparedWrites.push(prepareWrite(file, json(config)))
+    if (!plan.desktop) continue
+    try {
+      const write = prepareWrite(plan.desktop.file, json(plan.desktop.config))
+      preparedDesktopWrites.push({ plan, ...write })
+    } catch (error) {
+      plan.desktopSkip = `could not prepare ${plan.desktop.file} (${errorMessage(error)}); Desktop registration skipped`
+      plan.desktop = undefined
+    }
   }
 } catch (error) {
-  for (const { temp } of preparedWrites) fs.rmSync(temp, { force: true })
+  for (const { temp } of [...preparedWrites, ...preparedDesktopWrites]) fs.rmSync(temp, { force: true })
   for (const dir of createdDirs.reverse()) {
     try {
       fs.rmdirSync(dir)
     } catch {}
   }
-  console.error(`error: ${error instanceof Error ? error.message : String(error)}; no files were changed`)
+  console.error(`error: ${errorMessage(error)}; no files were changed`)
   process.exit(1)
 }
 
 try {
   for (const { temp, file } of preparedWrites) fs.renameSync(temp, file)
 } catch (error) {
-  for (const { temp } of preparedWrites) fs.rmSync(temp, { force: true })
-  console.error(`error: ${error instanceof Error ? error.message : String(error)}`)
+  for (const { temp } of [...preparedWrites, ...preparedDesktopWrites]) fs.rmSync(temp, { force: true })
+  console.error(`error: ${errorMessage(error)}`)
   process.exit(1)
 }
 
-for (const { destination, entry, cliFile, opencodeFile } of plans) {
+for (const prepared of preparedDesktopWrites) {
+  try {
+    fs.renameSync(prepared.temp, prepared.file)
+    prepared.plan.desktopWritten = true
+  } catch (error) {
+    fs.rmSync(prepared.temp, { force: true })
+    prepared.plan.desktopSkip = `could not write ${prepared.file} (${errorMessage(error)}); Desktop registration skipped`
+  }
+}
+
+for (const { destination, entry, cliFile, desktop, desktopSkip, desktopWritten } of plans) {
   for (const name of fs.readdirSync(entry)) {
     const full = path.join(entry, name)
     if (/\.tsx?$/.test(name) && fs.lstatSync(full).isFile()) fs.rmSync(full, { force: true })
@@ -233,5 +268,6 @@ for (const { destination, entry, cliFile, opencodeFile } of plans) {
     }
   }
   console.log(`installed -> ${destination}`)
-  console.log(`registered in ${cliFile} and ${opencodeFile}`)
+  console.log(`registered in ${cliFile}${desktopWritten ? ` and ${desktop.file}` : ""}`)
+  if (desktopSkip) console.error(`Warning: ${desktopSkip}`)
 }

@@ -333,7 +333,7 @@ describe("install.sh cli.json registration", () => {
     })
   })
 
-  test("does not mutate old installation or cli when opencode.json write fails", () => {
+  test("skips Desktop registration and still installs TUI when opencode.json write fails", () => {
     const rawTui = '{"plugin":["opencode-ghost"]}'
     const run = sandbox({
       cli: () => ({ plugins: ["other"] }),
@@ -343,10 +343,65 @@ describe("install.sh cli.json registration", () => {
         symlinkSync(join(dir, "missing/opencode.json"), join(dir, "opencode.json"))
       },
     })
-    expect(run.result.exitCode).not.toBe(0)
-    expect(run.rawTui()).toBe(rawTui)
-    expect(run.readCli().plugins).toEqual(["other"])
-    expectInstallationUnchanged(run.configDir)
+    expect(run.result.exitCode).toBe(0)
+    expect(JSON.parse(run.rawTui()).plugin).toEqual([])
+    expect(run.readCli().plugins).toEqual(["other", join(run.configDir, "plugins/opencode-ghost")])
+    expect(existsSync(join(run.configDir, "plugins/opencode-ghost/package.json"))).toBe(true)
+    expect(run.result.stderr.toString()).toContain("Desktop registration skipped")
+  })
+
+  test("skips Desktop registration for commented opencode.json without aborting TUI install", () => {
+    const raw = '{ // comment\n "plugins": []\n}\n'
+    const run = sandbox({ before: (dir) => writeFileSync(join(dir, "opencode.json"), raw) })
+    expect(run.result.exitCode).toBe(0)
+    expect(readFileSync(join(run.configDir, "opencode.json"), "utf8")).toBe(raw)
+    expect(run.readCli().plugins).toEqual([join(run.configDir, "plugins/opencode-ghost")])
+    expect(existsSync(join(run.configDir, "plugins/opencode-ghost/package.json"))).toBe(true)
+    expect(run.result.stderr.toString()).toContain("Desktop registration skipped")
+  })
+
+  test("does not create opencode.json beside an existing opencode.jsonc", () => {
+    const raw = '{ // comment\n "plugins": ["other"]\n}\n'
+    const run = sandbox({ before: (dir) => writeFileSync(join(dir, "opencode.jsonc"), raw) })
+    expect(run.result.exitCode).toBe(0)
+    expect(existsSync(join(run.configDir, "opencode.json"))).toBe(false)
+    expect(readFileSync(join(run.configDir, "opencode.jsonc"), "utf8")).toBe(raw)
+    expect(run.readCli().plugins).toEqual([join(run.configDir, "plugins/opencode-ghost")])
+    expect(run.result.stderr.toString()).toContain("opencode.jsonc")
+  })
+
+  test("skips Desktop registration only for the target with an unreadable opencode.json", () => {
+    const root = mkdtempSync(join(tmpdir(), "ghost-multi-desktop-"))
+    roots.push(root)
+    const first = join(root, "first")
+    const second = join(root, "second")
+    mkdirSync(first, { recursive: true })
+    mkdirSync(second, { recursive: true })
+    const raw = '{ // comment\n "plugins": []\n}\n'
+    writeFileSync(join(first, "opencode.json"), raw)
+    const result = Bun.spawnSync(["bash", join(repoDir, "install.sh"), first, second], {
+      cwd: repoDir,
+      env: { ...process.env, HOME: root, PATH: process.env.PATH },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(result.exitCode).toBe(0)
+    expect(readFileSync(join(first, "opencode.json"), "utf8")).toBe(raw)
+    expect(specs(JSON.parse(readFileSync(join(first, "cli.json"), "utf8")))).toEqual([join(first, "plugins/opencode-ghost")])
+    expect(specs(JSON.parse(readFileSync(join(second, "opencode.json"), "utf8")))).toEqual([join(second, "plugins/opencode-ghost")])
+    expect(existsSync(join(first, "plugins/opencode-ghost/package.json"))).toBe(true)
+    expect(existsSync(join(second, "plugins/opencode-ghost/package.json"))).toBe(true)
+    expect(result.stderr.toString()).toContain("Desktop registration skipped")
+  })
+
+  test("skips Desktop registration when opencode.json is a directory", () => {
+    const run = sandbox({ before: (dir) => mkdirSync(join(dir, "opencode.json")) })
+    expect(run.result.exitCode).toBe(0)
+    expect(existsSync(join(run.configDir, "opencode.json"))).toBe(true)
+    expect(run.readCli().plugins).toEqual([join(run.configDir, "plugins/opencode-ghost")])
+    expect(existsSync(join(run.configDir, "plugins/opencode-ghost/package.json"))).toBe(true)
+    expect(run.result.stderr.toString()).toContain("Desktop registration skipped")
+    expect(run.result.stderr.toString()).not.toContain("EISDIR")
   })
 
   test("normalizes object registrations whose only options were removed", () => {
@@ -362,7 +417,7 @@ describe("install.sh cli.json registration", () => {
     roots.push(root)
     const configDir = join(root, "opencode")
     mkdirSync(configDir, { recursive: true })
-    symlinkSync(join(configDir, "missing/opencode.json"), join(configDir, "opencode.json"))
+    symlinkSync(join(configDir, "missing/cli.json"), join(configDir, "cli.json"))
     const result = Bun.spawnSync(["bash", join(repoDir, "install.sh"), configDir], {
       cwd: repoDir,
       env: { ...process.env, HOME: root, PATH: process.env.PATH },
@@ -372,6 +427,6 @@ describe("install.sh cli.json registration", () => {
     expect(result.exitCode).not.toBe(0)
     expect(existsSync(join(configDir, "plugins/opencode-ghost"))).toBe(false)
     expect(existsSync(join(configDir, "plugins"))).toBe(false)
-    expect(existsSync(join(configDir, "cli.json"))).toBe(false)
+    expect(existsSync(join(configDir, "opencode.json"))).toBe(false)
   })
 })

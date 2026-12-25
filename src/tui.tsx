@@ -75,7 +75,6 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
     const reverted = new Set<string>()
     const turns = createTurnTracker()
     const pendingCompletions = new Set<string>()
-    const acceptedSuggestions = new WeakSet<Suggestion>()
     const [composerRevision, setComposerRevision] = createSignal(0)
     const inline = createInlinePlaceholder()
     let ghostColor: () => ReturnType<typeof dimPlaceholderColor>
@@ -194,6 +193,10 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
       if (!isCurrentSession(sessionID)) return
       lifecycle.cancel(sessionID)
     }
+    const resumePending = (sessionID: string) => {
+      if (!pendingCompletions.has(sessionID) || !canGenerate(sessionID) || lifecycle.active(sessionID)) return
+      lifecycle.schedule(sessionID)
+    }
 
     let eventSequence = 0
     const offEvents = GHOST_SESSION_EVENTS.map((type) =>
@@ -202,9 +205,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
         const sessionID = eventSessionID(event.data)
         if (!sessionID) return
         if (action.type === "ignore") {
-          if (type === "session.status" && isCurrentSession(sessionID) && pendingCompletions.has(sessionID) && canGenerate(sessionID)) {
-            void lifecycle.run(sessionID)
-          }
+          if (type === "session.status" && isCurrentSession(sessionID)) resumePending(sessionID)
           return
         }
         if (action.type === "cancel") {
@@ -330,7 +331,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
           pendingCompletions.delete(route.sessionID)
           return
         }
-        void lifecycle.run(route.sessionID)
+        resumePending(route.sessionID)
       })
       createEffect(syncInline)
       return dispose
@@ -356,11 +357,9 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
       const { editor, normal } = getComposer(sessionID)
       if (!inline.visible(editor, current.text) || !isComposerEmpty(sessionID)) return false
       if (!composerAction(editor, () => context.renderer.currentFocusedEditor, context.keymap.mode.current(), normal, canGenerate(sessionID), current.text)) return false
-      if (!acceptedSuggestions.has(current)) {
-        acceptedSuggestions.add(current)
-        usage.count(current.model, "accepted")
-      }
+      usage.count(current.model, "accepted")
       inline.clear()
+      setSuggestion(undefined)
       return true
     }
 
@@ -378,7 +377,7 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
 
     const pending = () => {
       const sessionID = routeSessionID()
-      return (sessionID ? lifecycle.active(sessionID) : false) || suggestion() !== undefined
+      return (sessionID ? lifecycle.active(sessionID) || pendingCompletions.has(sessionID) : false) || suggestion() !== undefined
     }
 
     const offInput = observeComposerInput(context.renderer.keyInput, (event) => {
@@ -392,6 +391,11 @@ export const createGhostPlugin = (retryDelays?: readonly number[], lookupMs = LO
       return Boolean(inline.visible(editor, current.text) && acceptShortcuts(opts.acceptKeys, context.keymap.shortcuts).has(keyName(event)) && canGenerate(current.sessionID) && isComposerEmpty(current.sessionID))
     }, () => {
       if (!pending() || !targetedEditor()) return
+      const sessionID = routeSessionID()
+      if (sessionID) {
+        pendingCompletions.delete(sessionID)
+        lifecycle.interrupt(sessionID)
+      }
       inline.clear()
     })
 

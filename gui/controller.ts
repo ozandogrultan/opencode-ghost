@@ -9,7 +9,7 @@ import {
   type DiagnosticEntry,
 } from "../src/diagnostics"
 import { checkModelAvailability } from "../src/doctor"
-import { SuggestionModelError } from "../src/errors"
+import { restoreModelFailure, SuggestionModelError } from "../src/errors"
 import { eventSessionID, sessionEventAction } from "../src/events"
 import { createFallbacks } from "../src/fallback"
 import { runSuggestion } from "../src/generation"
@@ -74,6 +74,33 @@ function rawDisabledPaths(options: Readonly<Record<string, unknown>>): string[] 
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 }
 
+function rpcErrorBody(response: ServerResponse<unknown>): { type: string; message?: string; data?: unknown } | undefined {
+  const candidates: unknown[] = []
+  if (response.json !== undefined) candidates.push(response.json)
+  if (response.text) {
+    try {
+      candidates.push(JSON.parse(response.text))
+    } catch {
+      // Keep looking at the structured response fields.
+    }
+  }
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") continue
+    const record = candidate as Record<string, unknown>
+    for (const value of [record, record.error]) {
+      if (!value || typeof value !== "object") continue
+      const entry = value as Record<string, unknown>
+      if (typeof entry.type !== "string") continue
+      return {
+        type: entry.type,
+        ...(typeof entry.message === "string" ? { message: entry.message } : {}),
+        ...(entry.data !== undefined ? { data: entry.data } : {}),
+      }
+    }
+  }
+  return undefined
+}
+
 export function createGuiController(ctx: WindowContext): { dispose(): void } {
   const sessions = ctx.GetService("Sessions")
   const server = ctx.GetService("Server")
@@ -119,7 +146,6 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
   let suggestion: Suggestion | undefined
   const revertState = new Map<string, boolean>()
   const predictions = new Map<string, Prediction>()
-  let acceptedSuggestions = new WeakSet<Suggestion>()
 
   let disposed = false
   let warned = false
@@ -137,6 +163,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
   let pathResolution: Promise<void> = Promise.resolve()
   let optionsReloadTimers: ReturnType<typeof setTimeout>[] = []
   let optionsRequest = 0
+  let rpcRequestCounter = 0
   const pendingCompletions = new Set<string>()
   const rememberPending = (key: string) => {
     pendingCompletions.delete(key)
@@ -296,7 +323,6 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     for (const key of [...predictions.keys()]) interruptPrediction(key)
     if (clearSuggestions) {
       suggestion = undefined
-      acceptedSuggestions = new WeakSet<Suggestion>()
       pendingCompletions.clear()
     }
     syncGhost()
@@ -385,30 +411,54 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     input: { prompt: string; model: { providerID: string; id: string; variant?: string } },
     requestOptions?: { signal?: AbortSignal },
   ): Promise<{ text: string }> => {
-    if (requestOptions?.signal?.aborted) throw requestOptions.signal.reason ?? new Error("Aborted")
-    const response = await server.RpcAsync<{ output?: { text?: unknown } }>(
-      "ghost",
-      "generate",
-      {
-        prompt: input.prompt,
-        model: {
-          providerID: input.model.providerID,
-          id: input.model.id,
-          ...(input.model.variant ? { variant: input.model.variant } : {}),
-        },
-        directory: session.directory,
-      },
-      { server: session.serverId, directory: session.directory, timeout: RPC_TIMEOUT_SECONDS },
-    )
-    if (!response.ok) {
-      const error = new Error(response.error ?? `Ghost RPC failed (HTTP ${response.status})`) as Error & { statusCode?: number }
-      error.statusCode = response.status
-      throw error
+    const signal = requestOptions?.signal
+    if (signal?.aborted) throw signal.reason ?? new Error("Aborted")
+    const requestID = `${Date.now().toString(36)}-${++rpcRequestCounter}`
+    let cancelled = false
+    const cancel = () => {
+      if (cancelled) return
+      cancelled = true
+      void server.RpcAsync(
+        "ghost",
+        "cancel",
+        { requestID, directory: session.directory },
+        { server: session.serverId, directory: session.directory, timeout: 5 },
+      ).catch(() => {})
     }
-    const body = response.json as { output?: { text?: unknown }; data?: { text?: unknown }; text?: unknown } | undefined
-    const text = body?.output?.text ?? body?.data?.text ?? body?.text
-    if (typeof text !== "string") throw new Error("Ghost RPC returned no text")
-    return { text }
+    signal?.addEventListener("abort", cancel, { once: true })
+    try {
+      const response = await server.RpcAsync<{ output?: { text?: unknown } }>(
+        "ghost",
+        "generate",
+        {
+          prompt: input.prompt,
+          model: {
+            providerID: input.model.providerID,
+            id: input.model.id,
+            ...(input.model.variant ? { variant: input.model.variant } : {}),
+          },
+          directory: session.directory,
+          requestID,
+        },
+        { server: session.serverId, directory: session.directory, timeout: RPC_TIMEOUT_SECONDS },
+      )
+      if (signal?.aborted) throw signal.reason ?? new Error("Aborted")
+      if (!response.ok) {
+        const rpcError = rpcErrorBody(response)
+        if (rpcError?.type === "generation_failed" && rpcError.data !== undefined) {
+          throw restoreModelFailure(rpcError.message ?? response.error ?? "Ghost RPC failed", rpcError.data)
+        }
+        const error = new Error(rpcError?.message ?? response.error ?? `Ghost RPC failed (HTTP ${response.status})`) as Error & { statusCode?: number }
+        error.statusCode = response.status
+        throw error
+      }
+      const body = response.json as { output?: { text?: unknown }; data?: { text?: unknown }; text?: unknown } | undefined
+      const text = body?.output?.text ?? body?.data?.text ?? body?.text
+      if (typeof text !== "string") throw new Error("Ghost RPC returned no text")
+      return { text }
+    } finally {
+      signal?.removeEventListener("abort", cancel)
+    }
   }
 
   const clientFor = (session: Session) => {
@@ -587,14 +637,13 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     const current = currentSuggestion()
     if (!current) return false
     try {
-      if (!acceptedSuggestions.has(current)) {
-        acceptedSuggestions.add(current)
-        usage.count(current.model, "accepted")
-      }
+      usage.count(current.model, "accepted")
       composer.InsertText(current.text)
       composer.Focus()
       composer.ClearGhostText()
       lastGhost = undefined
+      suggestion = undefined
+      syncGhost()
       return true
     } catch (error) {
       notify(`Ghost insert failed: ${errorDetail(error)}`, "error")
@@ -702,7 +751,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     run: (input) => commands.run(input),
   })
 
-  const fetchReloadedOptions = async (reschedule = true) => {
+  const fetchReloadedOptions = async () => {
     try {
       const session = currentSession()
       if (!session) return
@@ -727,7 +776,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
       const raw = output && typeof output === "object" ? output.options : undefined
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return
       if (stableStringify(raw) === stableStringify(rawOptions)) return
-      applyOptions(raw as Readonly<Record<string, unknown>>, reschedule)
+      applyOptions(raw as Readonly<Record<string, unknown>>)
     } catch {
       // Keep the current options when the server cannot report them.
     }
@@ -742,7 +791,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     ]
   }
 
-  const applyOptions = (raw: Readonly<Record<string, unknown>>, reschedule = true) => {
+  const applyOptions = (raw: Readonly<Record<string, unknown>>) => {
     const next = resolveOptions(raw, parseDisabledPaths)
     const acceptChanged = opts.acceptKeys.join("\0") !== next.acceptKeys.join("\0")
     Object.assign(opts, next)
@@ -756,10 +805,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     turns.clear()
     cancelAllPredictions(true)
     if (acceptChanged) registerAcceptCommands()
-    const session = currentSession()
-    pathResolution = resolveDisabledPaths(session).then(() => {
-      if (reschedule && session && !disposed && isCurrentKey(sessionKey(session))) schedulePrediction(session)
-    })
+    pathResolution = resolveDisabledPaths(currentSession())
   }
 
   const onExecutionStarted = (session: Session) => {
@@ -784,7 +830,7 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     }
     const session = currentSession()
     pathResolution = resolveDisabledPaths(session)
-    void fetchReloadedOptions(false)
+    void fetchReloadedOptions()
     syncGhost()
   })
 
@@ -803,7 +849,15 @@ export function createGuiController(ctx: WindowContext): { dispose(): void } {
     }
   })
 
-  composer.TextChanged.Connect(() => syncGhost())
+  composer.TextChanged.Connect(() => {
+    const session = currentSession()
+    if (session) {
+      const key = sessionKey(session)
+      pendingCompletions.delete(key)
+      cancelPredictionForKey(key, false)
+    }
+    syncGhost()
+  })
   composer.FocusChanged.Connect(() => syncGhost())
   composer.PickerChanged.Connect(() => syncGhost())
 

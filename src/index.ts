@@ -1,7 +1,8 @@
 import { Plugin } from "@opencode/plugin"
+import { snapshotModelFailure } from "./errors"
 import { removedOptionKeys } from "./options"
 import { canonicalPath, isDisabledDirectory, parseDisabledPaths } from "./paths"
-import { GhostRpc, isGhostGenerateInput, isGhostResolvePathsInput } from "./rpc"
+import { GhostRpc, isGhostCancelInput, isGhostGenerateInput, isGhostResolvePathsInput } from "./rpc"
 
 const MAX_DISABLED_PATHS = 256
 
@@ -9,6 +10,8 @@ export default Plugin.define({
   id: "ghost",
   async setup(ctx) {
     if (!ctx.rpc || typeof ctx.rpc.register !== "function") return
+    const active = new Map<string, AbortController>()
+    const activeKey = (directory: string, requestID: string) => `${directory}\n${requestID}`
     await ctx.rpc.register(GhostRpc, {
       generate: async (input, call) => {
         if (!isGhostGenerateInput(input)) throw new Error("Invalid Ghost generate input")
@@ -24,11 +27,28 @@ export default Plugin.define({
             ...(input.model.variant ? { variant: input.model.variant } : {}),
           },
         }
-        const options = { signal: call.signal }
-        const result = ctx.experimental?.generate?.text
-          ? await ctx.experimental.generate.text(request, options)
-          : await ctx.generate.text(request, options)
-        return { text: result.text ?? "" }
+        const local = input.requestID ? new AbortController() : undefined
+        const key = input.requestID ? activeKey(input.directory, input.requestID) : undefined
+        if (local && key) active.set(key, local)
+        const options = { signal: local ? AbortSignal.any([call.signal, local.signal]) : call.signal }
+        try {
+          const result = ctx.experimental?.generate?.text
+            ? await ctx.experimental.generate.text(request, options)
+            : await ctx.generate.text(request, options)
+          return { text: result.text ?? "" }
+        } catch (error) {
+          const failure = snapshotModelFailure(error)
+          return call.error("generation_failed", failure.message, failure)
+        } finally {
+          if (key && active.get(key) === local) active.delete(key)
+        }
+      },
+      cancel: async (input) => {
+        if (!isGhostCancelInput(input)) throw new Error("Invalid Ghost cancel input")
+        const controller = active.get(activeKey(input.directory, input.requestID))
+        if (!controller) return { cancelled: false }
+        controller.abort(new Error("Generation cancelled"))
+        return { cancelled: true }
       },
       resolvePaths: async (input) => {
         if (!isGhostResolvePathsInput(input)) throw new Error("Invalid Ghost resolvePaths input")

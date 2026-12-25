@@ -5,11 +5,22 @@ import { join } from "node:path"
 import plugin from "../src/index"
 import { GhostRpc } from "../src/rpc"
 
-type Registered = Record<string, (input: unknown, context: { signal: AbortSignal }) => Promise<unknown>>
+type RpcContext = {
+  signal: AbortSignal
+  error(type: string, message: string, data?: unknown): { type: string; message: string; data?: unknown }
+}
+type Registered = Record<string, (input: unknown, context: RpcContext) => Promise<unknown>>
+const rpcContext = (signal: AbortSignal): RpcContext => ({
+  signal,
+  error: (type, message, data) => ({ type, message, ...(data === undefined ? {} : { data }) }),
+})
 
-async function setup(options: Record<string, unknown> = {}, generateText = async () => ({ text: "unused" })) {
+async function setup(
+  options: Record<string, unknown> = {},
+  generateText: (options?: { signal?: AbortSignal }) => Promise<{ text: string }> = async () => ({ text: "unused" }),
+) {
   let registered: Registered | undefined
-  const calls: Array<{ prompt: string; model: { providerID: string; id: string; variant?: string } }> = []
+  const calls: Array<{ prompt: string; model: { providerID: string; id: string; variant?: string }; requestID?: string }> = []
   const ctx = {
     options,
     rpc: {
@@ -23,8 +34,7 @@ async function setup(options: Record<string, unknown> = {}, generateText = async
       generate: {
         async text(input: (typeof calls)[number], options: { signal?: AbortSignal }) {
           calls.push(input)
-          void options
-          return generateText()
+          return generateText(options)
         },
       },
     },
@@ -60,7 +70,7 @@ test("Ghost server RPC calls stateless generation with prompt, model, directory,
   await plugin.setup(ctx as never)
   const result = await registered!.generate(
     { prompt: "Predict next", model: { providerID: "stub", id: "small", variant: "low" }, directory: "/project" },
-    { signal: controller.signal },
+    rpcContext(controller.signal),
   )
   expect(result).toEqual({ text: "  commit it  " })
   expect(calls).toEqual([{ prompt: "Predict next", model: { providerID: "stub", id: "small", variant: "low" } }])
@@ -69,10 +79,10 @@ test("Ghost server RPC calls stateless generation with prompt, model, directory,
 test("Ghost server RPC rejects malformed input", async () => {
   const { registered } = await setup()
   await expect(
-    registered.generate({ prompt: "Predict next", model: { providerID: "stub" }, directory: "/project" }, { signal: new AbortController().signal }),
+    registered.generate({ prompt: "Predict next", model: { providerID: "stub" }, directory: "/project" }, rpcContext(new AbortController().signal)),
   ).rejects.toThrow("Invalid Ghost generate input")
   await expect(
-    registered.generate({ prompt: "Predict next", model: { providerID: "stub", id: "small" } }, { signal: new AbortController().signal }),
+    registered.generate({ prompt: "Predict next", model: { providerID: "stub", id: "small" } }, rpcContext(new AbortController().signal)),
   ).rejects.toThrow("Invalid Ghost generate input")
 })
 
@@ -86,13 +96,13 @@ test("Ghost server RPC rejects disabled directories", async () => {
     await expect(
       registered.generate(
         { prompt: "Predict next", model: { providerID: "stub", id: "small" }, directory: sub },
-        { signal: new AbortController().signal },
+        rpcContext(new AbortController().signal),
       ),
     ).rejects.toThrow("Suggestions are disabled for this directory.")
     expect(calls).toHaveLength(0)
     const result = await registered.generate(
       { prompt: "Predict next", model: { providerID: "stub", id: "small" }, directory: join(root, "other") },
-      { signal: new AbortController().signal },
+      rpcContext(new AbortController().signal),
     )
     expect(result).toEqual({ text: "unused" })
     expect(calls).toHaveLength(1)
@@ -113,7 +123,7 @@ test("Ghost server RPC resolvePaths canonicalizes paths and directories and reje
     expect(registered?.resolvePaths).toBeDefined()
     const result = await registered!.resolvePaths(
       { paths: [join(disabled, "..", "secret"), " "], directory: sub },
-      { signal: new AbortController().signal },
+      rpcContext(new AbortController().signal),
     )
     expect(result).toEqual({
       paths: [realpathSync(disabled)],
@@ -123,19 +133,19 @@ test("Ghost server RPC resolvePaths canonicalizes paths and directories and reje
     })
     const siblingResult = await registered!.resolvePaths(
       { paths: [disabled], directory: sibling },
-      { signal: new AbortController().signal },
+      rpcContext(new AbortController().signal),
     )
     expect(siblingResult).toEqual({ paths: [realpathSync(disabled)], invalid: [], directory: realpathSync(sibling), disabled: false })
     const blankResult = await registered!.resolvePaths(
       { paths: [disabled], directory: "  " },
-      { signal: new AbortController().signal },
+      rpcContext(new AbortController().signal),
     )
     expect(blankResult).toEqual({ paths: [realpathSync(disabled)], invalid: [], disabled: true })
     await expect(
-      registered!.resolvePaths({ paths: Array.from({ length: 257 }, (_, index) => `/path-${index}`) }, { signal: new AbortController().signal }),
+      registered!.resolvePaths({ paths: Array.from({ length: 257 }, (_, index) => `/path-${index}`) }, rpcContext(new AbortController().signal)),
     ).rejects.toThrow("Too many Ghost disabledPaths")
     await expect(
-      registered!.resolvePaths({ paths: "bad" }, { signal: new AbortController().signal }),
+      registered!.resolvePaths({ paths: "bad" }, rpcContext(new AbortController().signal)),
     ).rejects.toThrow("Invalid Ghost resolvePaths input")
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -153,7 +163,59 @@ test("Ghost server RPC options returns a snapshot without removed sensitive keys
     argHints: {},
   })
   expect(registered?.options).toBeDefined()
-  expect(await registered!.options({}, { signal: new AbortController().signal })).toEqual({
+  expect(await registered!.options({}, rpcContext(new AbortController().signal))).toEqual({
     options: { model: "stub/small", acceptKeys: ["tab"], idleDelayMs: 0 },
   })
+})
+test("Ghost server RPC cancel aborts active generation by request ID", async () => {
+  let started!: () => void
+  const startedPromise = new Promise<void>((resolve) => { started = resolve })
+  let seenSignal: AbortSignal | undefined
+  const { registered } = await setup({}, async (options) => {
+    seenSignal = options?.signal
+    started()
+    return await new Promise<never>((_resolve, reject) => {
+      seenSignal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
+    })
+  })
+  const pending = registered.generate(
+    { prompt: "Predict next", model: { providerID: "stub", id: "small" }, directory: "/project", requestID: "req-1" },
+    rpcContext(new AbortController().signal),
+  )
+  await startedPromise
+  expect(await registered.cancel({ requestID: "req-1", directory: "/project" }, rpcContext(new AbortController().signal))).toEqual({ cancelled: true })
+  expect(seenSignal?.aborted).toBe(true)
+  await expect(pending).resolves.toMatchObject({ type: "generation_failed", message: "aborted" })
+  expect(await registered.cancel({ requestID: "missing", directory: "/project" }, rpcContext(new AbortController().signal))).toEqual({ cancelled: false })
+  await expect(registered.cancel({ requestID: 1, directory: "/project" }, rpcContext(new AbortController().signal))).rejects.toThrow("Invalid Ghost cancel input")
+})
+
+test("Ghost server RPC returns declared structured errors for provider failures", async () => {
+  const { registered, calls } = await setup({}, async () => {
+    throw Object.assign(new Error("blocked by content filter"), {
+      _tag: "ProviderRequestError",
+      name: "ProviderRequestError",
+      reason: "content_filter",
+      status: 403,
+      retryAfterMs: 1200,
+    })
+  })
+  expect(GhostRpc.methods.generate.errors).toHaveProperty("generation_failed")
+  const result = await registered.generate(
+    { prompt: "Predict next", model: { providerID: "stub", id: "small" }, directory: "/project" },
+    rpcContext(new AbortController().signal),
+  )
+  expect(result).toEqual({
+    type: "generation_failed",
+    message: "blocked by content filter",
+    data: {
+      message: "blocked by content filter",
+      tag: "ProviderRequestError",
+      name: "ProviderRequestError",
+      reason: "content_filter",
+      status: 403,
+      retryAfterMs: 1200,
+    },
+  })
+  expect(calls).toHaveLength(1)
 })

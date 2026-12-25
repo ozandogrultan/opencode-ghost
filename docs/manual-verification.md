@@ -66,15 +66,15 @@ No user message is sent and no assistant reply is started. Screenshot.
    focused, and no user message or assistant turn is started.
 3. Type ` and push`; verify it is appended to the accepted text.
 4. Delete the entire draft (or undo the insertion) back to an empty composer.
-5. Verify the same ghost `commit the changes` returns without another model
-   request or generation toast.
+5. Verify the ghost `commit the changes` does not return and no new model
+   request is sent.
 6. Start another turn (provide assistant reply `Second answer.` and suggestion
    `run the tests`), wait for `run the tests` to appear, and press `Right`.
 7. Verify the suggestion becomes editable text and does not submit.
 
 Expected: both default accept keys insert without submitting; accepted text is
-ordinary editable input; deleting it restores the retained suggestion without a
-new model call. Screenshot before accept, after accept, and after restore.
+ordinary editable input; acceptance clears the suggestion, so emptying the
+composer does not restore it. Screenshot before accept and after accept.
 
 ### 4. Enter, navigation, and non-empty draft
 
@@ -103,19 +103,18 @@ drafts suppress display and acceptance.
 Expected: the draft wins over the suggestion; the suggestion is cleared on the
 new turn and replaced only by the new turn's suggestion. Screenshot.
 
-### 6. Typing during debounce keeps pending generation
+### 6. Typing during debounce aborts pending generation
 
 1. Configure `idleDelayMs` around 700 ms.
 2. Submit a prompt and let the assistant reply finish.
 3. Before the debounce expires, type `typing before debounce`.
 4. Wait longer than the debounce and inspect pending model calls and the
-   composer. The suggestion request completes in the background while the
-   draft is present; no ghost appears over the draft.
+   composer. The pending suggestion must be cancelled; no model call finishes
+   and no ghost appears while the draft is present.
 5. Delete the draft back to empty.
 
-Expected: the pending suggestion finishes and appears immediately when the
-composer becomes empty, without another model request. Starting a new execution
-or leaving the session still cancels pending work.
+Expected: typing aborts the pending suggestion, and clearing the draft shows no
+ghost or new model call. A later completed turn generates normally.
 
 ### 7. Unusable reply guardrails
 
@@ -303,9 +302,12 @@ profile; temporary diagnostics, cooldowns, usage counts, and suggestions reset.
 3. Verify the ghost clears while compaction is running.
 4. After compaction finishes, verify the suggestion is regenerated for the
    same turn without a duplicate request.
+5. Repeat with a setup that emits `session.compaction.started` followed by
+   `session.compaction.failed`; verify the suggestion is regenerated too.
 
-Expected: compaction clears the old ghost, then recovery regenerates once; failed
-or interrupted turns and idle status events do not schedule extra generations.
+Expected: compaction clears the old ghost, then `session.compaction.ended` or
+`session.compaction.failed` recovers once; failed or interrupted executions and
+idle status events do not schedule extra generations.
 
 ### 20. Teardown
 

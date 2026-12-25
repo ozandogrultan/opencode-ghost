@@ -154,6 +154,23 @@ test("warning can be re-armed", () => {
   lifecycle.dispose()
 })
 
+test("schedule preserves the debounce and can recover a completion dropped while busy", async () => {
+  let idle = false
+  const calls: string[] = []
+  const lifecycle = createSessionLifecycle(30, () => idle, async (id) => { calls.push(id) }, () => {})
+  lifecycle.succeeded("busy-turn", "session")
+  await Bun.sleep(45)
+  expect(calls).toEqual([])
+  idle = true
+  lifecycle.schedule("session")
+  expect(lifecycle.active("session")).toBe(true)
+  await Bun.sleep(10)
+  expect(calls).toEqual([])
+  await Bun.sleep(30)
+  expect(calls).toEqual(["session"])
+  lifecycle.dispose()
+})
+
 test("completion gates on observation, not idleness, and the run re-checks after the delay", async () => {
   let idle = false
   const calls: string[] = []

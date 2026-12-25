@@ -29,6 +29,13 @@ export function createSessionLifecycle(
     }
     return state
   }
+  const scheduleRun = (sessionID: string) => {
+    const state = stateFor(sessionID)
+    state.timer = setTimeout(() => {
+      state.timer = undefined
+      void run(sessionID)
+    }, delay)
+  }
   const interrupt = (sessionID?: string) => {
     const targets = sessionID === undefined ? [...runs.keys()] : [sessionID]
     for (const id of targets) {
@@ -68,17 +75,19 @@ export function createSessionLifecycle(
     cancel,
     cancelAll() { cancel() },
     run,
+    interrupt,
+    schedule(sessionID: string) {
+      if (disposed || !observed(sessionID)) return
+      interrupt(sessionID)
+      scheduleRun(sessionID)
+    },
     succeeded(id: string, sessionID: string) {
       const key = `${sessionID}\n${id}`
       if (disposed || !observed(sessionID) || completed.has(key)) return
       completed.add(key)
       if (completed.size > COMPLETION_HISTORY_LIMIT) completed.delete(completed.values().next().value!)
       interrupt(sessionID)
-      const state = stateFor(sessionID)
-      state.timer = setTimeout(() => {
-        state.timer = undefined
-        void run(sessionID)
-      }, delay)
+      scheduleRun(sessionID)
     },
     forget(sessionID: string) {
       interrupt(sessionID)

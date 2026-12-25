@@ -43,6 +43,13 @@ const MODEL = {
   cost: [],
 }
 
+const BACKUP = {
+  ...MODEL,
+  providerID: "backup",
+  id: "fast",
+  name: "Fast",
+}
+
 const MESSAGES = [
   { id: "u1", type: "user", text: "add a test for this" },
   {
@@ -63,6 +70,8 @@ type HarnessConfig = {
   resolvePathsResults?: Array<{ paths: string[]; directory?: string; disabled?: boolean }>
   optionsGates?: Array<ReturnType<typeof deferred<void>>>
   serverOptionsByServer?: Record<string, Record<string, unknown>>
+  models?: unknown[]
+  rpcFailures?: Array<{ status: number; error?: string; text?: string; json?: unknown }>
   httpError?: "message" | "agent" | "model"
   store?: StoreService
   serverOptions?: Record<string, unknown>
@@ -124,7 +133,8 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   const commands: CommandSpec[] = []
   const toasts: Array<{ title: string; description: string; variant?: string }> = []
   const alerts: Array<{ title: string; body?: string }> = []
-  const rpcCalls: Array<{ model: { providerID: string; id: string; variant?: string }; prompt: string }> = []
+  const rpcCalls: Array<{ model: { providerID: string; id: string; variant?: string }; prompt: string; requestID?: string }> = []
+  const rpcCancels: unknown[] = []
   const resolvePathInputs: unknown[] = []
   const resolvePathOptions: unknown[] = []
   const rpcOptions: unknown[] = []
@@ -190,11 +200,15 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
       let data: unknown
       if (kind === "message") data = messages
       else if (kind === "agent") data = []
-      else if (kind === "model") data = [MODEL]
+      else if (kind === "model") data = config.models ?? [MODEL]
       return { ok: true, status: 200, text: "", json: { data } as T } satisfies ServerResponse<T>
     },
     async RpcAsync<T>(rpcId: string, _method: string, input?: unknown, options?: unknown) {
       if (rpcId === "ghost") rpcOptions.push({ method: _method, options })
+      if (_method === "cancel") {
+        rpcCancels.push(input)
+        return { ok: true, status: 200, text: "", json: { output: { cancelled: true } } as T } satisfies ServerResponse<T>
+      }
       if (_method === "resolvePaths") {
         const call = resolvePathCalls++
         resolvePathInputs.push(input)
@@ -230,6 +244,16 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
       }
       rpcCalls.push(input as (typeof rpcCalls)[number])
       if (rpcGate) await rpcGate.promise
+      const declaredFailure = config.rpcFailures?.shift()
+      if (declaredFailure) {
+        return {
+          ok: false,
+          status: declaredFailure.status,
+          text: declaredFailure.text ?? (declaredFailure.json === undefined ? "" : JSON.stringify(declaredFailure.json)),
+          error: declaredFailure.error,
+          json: declaredFailure.json as T,
+        } satisfies ServerResponse<T>
+      }
       if (rpcGenerateFail) {
         return { ok: false, status: 500, text: "boom", error: "generate failed", json: undefined as T } satisfies ServerResponse<T>
       }
@@ -283,6 +307,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
     toasts,
     alerts,
     rpcCalls,
+    rpcCancels,
     resolvePathInputs,
     resolvePathOptions,
     rpcOptions,
@@ -361,7 +386,7 @@ function harness(options: Record<string, unknown> = {}, config: HarnessConfig = 
   }
 }
 
-test("shows ghost text after a finished turn, hides while typing, restores when empty, and accepts without submitting", async () => {
+test("shows ghost text after a finished turn, hides while typing, restores when empty, and accept clears it", async () => {
   const h = harness()
   try {
     expect(h.commands).toHaveLength(3)
@@ -401,10 +426,9 @@ test("shows ghost text after a finished turn, hides while typing, restores when 
     h.text = "edited after accepting"
     expect(h.ghost).toBeUndefined()
     h.text = ""
-    expect(h.ghost).toBe("run the tests")
-    expect(enabled(h.commands[0])).toBe(true)
-    expect(h.commands[0]?.run()).toBeUndefined()
-    expect(h.text).toBe("run the tests")
+    expect(h.ghost).toBeUndefined()
+    expect(enabled(h.commands[0])).toBe(false)
+    expect(h.commands[0]?.run()).toBe(false)
     expect(h.rpcCalls).toHaveLength(1)
   } finally {
     h.controller.dispose()
@@ -691,15 +715,22 @@ test("Desktop follows shared session event policy and recovers after compaction"
     expect(h.rpcCalls).toHaveLength(2)
     expect(h.ghost).toBe("run the tests")
 
+    fire("session.compaction.started", { sessionID: "session-1" })
+    expect(h.ghost).toBeUndefined()
+    fire("session.compaction.failed", { sessionID: "session-1" })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(3)
+    expect(h.ghost).toBe("run the tests")
+
     fire("session.execution.interrupted", { sessionID: "session-1" })
     await tick(20)
-    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.rpcCalls).toHaveLength(3)
 
     fire("session.status", { sessionID: "session-1", status: { type: "busy" } })
     expect(h.ghost).toBeUndefined()
     fire("session.deleted", { sessionID: "session-1" })
     expect(h.ghost).toBeUndefined()
-    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.rpcCalls).toHaveLength(3)
   } finally {
     h.controller.dispose()
   }
@@ -905,8 +936,14 @@ test("Desktop reloads plugin options after config.updated", async () => {
     })
     h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
     await tick(150)
-    expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "other", id: "model" })
+    expect(h.rpcCalls).toHaveLength(1)
     expect(h.commands.filter((command) => command.bind).map((command) => command.bind).sort()).toEqual(["ctrl+enter", "right", "tab"])
+    expect(h.ghost).toBeUndefined()
+    h.setMessages(turnMessages("options-turn"))
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(2)
+    expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "other", id: "model" })
     expect(h.ghost).toBe("run the tests")
   } finally {
     h.controller.dispose()
@@ -979,18 +1016,18 @@ test("Desktop surfaces HTTP failures for messages, agents, and models", async ()
   }
 })
 
-test("Desktop keeps pending generation while typing and shows it when cleared", async () => {
+test("Desktop typing during debounce cancels pending generation", async () => {
   const h = harness({ idleDelayMs: 30 })
   try {
     h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
     await tick(5)
     h.text = "typing before debounce"
     await tick(60)
-    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.rpcCalls).toHaveLength(0)
     expect(h.ghost).toBeUndefined()
     h.text = ""
-    expect(h.ghost).toBe("run the tests")
-    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+    expect(h.rpcCalls).toHaveLength(0)
   } finally {
     h.controller.dispose()
   }
@@ -1026,6 +1063,10 @@ test("Desktop resets the generation warning after options reload", async () => {
     h.setServerOptions({ model: "other/model", idleDelayMs: 0, acceptKeys: ["tab", "right"], maxChars: 200 })
     h.serverEvents.fire({ type: "config.updated", serverId: "local", data: {} })
     await tick(150)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(warnings()).toBe(1)
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
     expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "other", id: "model" })
     expect(warnings()).toBe(2)
   } finally {
@@ -1207,6 +1248,160 @@ test("Desktop ignores stale options responses after a route switch", async () =>
   } finally {
     stale.resolve()
     fresh.resolve()
+    h.controller.dispose()
+  }
+})
+test("Desktop restores structured provider errors from declared RPC failures", async () => {
+  const failure = {
+    status: 400,
+    error: "RPC call failed",
+    json: {
+      _tag: "RpcError",
+      type: "generation_failed",
+      message: "blocked by content filter",
+      data: {
+        message: "blocked by content filter",
+        tag: "ProviderRequestError",
+        name: "ProviderRequestError",
+        reason: "content_filter",
+        status: 403,
+      },
+    },
+  }
+  const h = harness({ idleDelayMs: 0 }, { rpcFailures: [failure] })
+  try {
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+    expect(h.toasts.some((toast) => toast.description.includes("blocked by content filter"))).toBe(true)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop does not fall through on a content-filter RPC failure", async () => {
+  const failure = {
+    status: 400,
+    error: "RPC call failed",
+    json: {
+      _tag: "RpcError",
+      type: "generation_failed",
+      message: "content filter",
+      data: {
+        message: "content filter",
+        tag: "ProviderRequestError",
+        name: "ProviderRequestError",
+        reason: "content_filter",
+        status: 403,
+      },
+    },
+  }
+  const h = harness({ idleDelayMs: 0, fallbackModels: ["backup/fast"] }, { rpcFailures: [failure] })
+  try {
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(1)
+    expect(h.ghost).toBeUndefined()
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop ignores structured RPC errors that are not generation_failed", async () => {
+  const failure = {
+    status: 400,
+    error: "RPC call failed",
+    json: {
+      _tag: "RpcError",
+      type: "rpc.internal",
+      message: "RPC call failed",
+      data: { message: "hidden provider detail", reason: "rate_limit", status: 429 },
+    },
+  }
+  const h = harness({ idleDelayMs: 0 }, { rpcFailures: [failure] })
+  try {
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(30)
+    expect(h.ghost).toBeUndefined()
+    expect(h.toasts.some((toast) => toast.description.includes("hidden provider detail"))).toBe(false)
+    expect(h.toasts.some((toast) => toast.description.includes("Configure a supported model"))).toBe(true)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop applies declared rate-limit errors to fallback cooldowns", async () => {
+  const failure = {
+    status: 400,
+    error: "RPC call failed",
+    json: {
+      _tag: "RpcError",
+      type: "generation_failed",
+      message: "slow down",
+      data: {
+        message: "slow down",
+        tag: "ProviderRequestError",
+        name: "ProviderRequestError",
+        reason: "rate_limit",
+        status: 429,
+        retryAfterMs: 1200,
+      },
+    },
+  }
+  const h = harness({ idleDelayMs: 0, fallbackModels: ["backup/fast"] }, { models: [MODEL, BACKUP], rpcFailures: [failure] })
+  try {
+    const event = () => h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    event()
+    await tick(30)
+    expect(h.rpcCalls.map((call) => call.model)).toEqual([
+      { providerID: "stub", id: "small" },
+      { providerID: "backup", id: "fast" },
+    ])
+    expect(h.ghost).toBe("run the tests")
+    h.setMessages(turnMessages("after-cooldown"))
+    event()
+    await tick(30)
+    expect(h.rpcCalls).toHaveLength(3)
+    expect(h.rpcCalls.at(-1)?.model).toEqual({ providerID: "backup", id: "fast" })
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test("Desktop aborts an in-flight generation and cancels the server request on typing", async () => {
+  const h = harness({ idleDelayMs: 0 })
+  const gate = deferred<void>()
+  h.setRpcGate(gate)
+  try {
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(20)
+    expect(h.rpcCalls).toHaveLength(1)
+    h.text = "draft"
+    await tick(5)
+    expect(h.rpcCancels).toHaveLength(1)
+    expect(h.rpcCancels[0]).toMatchObject({ requestID: h.rpcCalls[0]?.requestID, directory: "/project" })
+    gate.resolve()
+    await tick(30)
+    expect(h.ghost).toBeUndefined()
+    expect(h.rpcCalls).toHaveLength(1)
+  } finally {
+    gate.resolve()
+    h.controller.dispose()
+  }
+})
+
+test("Desktop clearing a draft to empty cancels pending generation", async () => {
+  const h = harness({ idleDelayMs: 30 })
+  try {
+    h.text = "draft"
+    h.serverEvents.fire({ type: "session.execution.succeeded", serverId: "local", data: { sessionID: "session-1" } })
+    await tick(5)
+    h.text = ""
+    await tick(60)
+    expect(h.rpcCalls).toHaveLength(0)
+    expect(h.ghost).toBeUndefined()
+  } finally {
     h.controller.dispose()
   }
 })

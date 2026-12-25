@@ -15,9 +15,11 @@ read it before changing behaviour.
   pre-render frame callback, the footer marker, the accept keymap, and
   `/suggest` command dialog.
 - `src/index.ts`, `src/rpc.ts` — server plugin entry and `ghost.generate`,
-  `ghost.resolvePaths` and `ghost.options` RPC contracts. `generate` enforces
-  `disabledPaths` server-side; `resolvePaths` canonicalizes paths and session
-  directory and returns the disabled state; `options` strips removed keys.
+  `ghost.cancel`, `ghost.resolvePaths` and `ghost.options` RPC contracts.
+  `generate` enforces `disabledPaths` server-side and maps provider failures to
+  declared structured `generation_failed` errors; `cancel` aborts an in-flight
+  request by ID; `resolvePaths` canonicalizes paths and session directory and
+  returns the disabled state; `options` strips removed keys.
 - `src/commands.ts`, `src/doctor.ts`, `src/events.ts`, `src/generation.ts`,
   `src/state.ts` — shared TUI/Desktop command dispatch, model checks, event
   policy, generation orchestration and persisted state helpers.
@@ -70,13 +72,14 @@ bash scripts/changelog.sh check
 - **Local registrations target directories/packages.** TUI accepts the
   installed `plugins/opencode-ghost` directory or repo `src`; Desktop requires
   the package root in `opencode.json` so `exports["./gui-experimental"]` and
-  the built `gui/index.js` resolve. Validate CLI, `opencode.json` and legacy TUI
-  configs before changing installed sources.
+  the built `gui/index.js` resolve. Validate CLI and legacy TUI configs before
+  changing installed sources; unparseable `opencode.json` or an existing
+  `opencode.jsonc` skips only Desktop registration.
 - **Observe input before the keymap.** Prepend public renderer key/paste
-  listeners and remove them on unload. Typing/pasting hides the preview but
-  does not cancel pending generation; a new execution, route change, disable,
-  model change or unload cancels it. Handled keys stop propagation; ordinary
-  listeners cannot reliably dismiss previews.
+  listeners and remove them on unload. Typing/pasting aborts pending generation
+  and hides the preview; a new execution, route change, disable, model change
+  or unload cancels it. Handled keys stop propagation; ordinary listeners
+  cannot reliably dismiss previews.
 - **Generation is stateless.** Suggestions come from `context.client.generate.text`,
   which creates no session. Never reintroduce a hidden-session fallback.
 - **Tool data stays out of prompts.** The transcript may name tools and say
@@ -110,13 +113,14 @@ bash scripts/changelog.sh check
   Otherwise `run` returns `false` so the key falls through to the host.
 - **Only the visible session generates after a completed turn.** Normal turn
   scheduling comes only from `session.execution.succeeded`; compaction/revert
-  recovery are explicit. Failed, interrupted, idle, duplicate status and
-  background/subagent completions must not generate.
+  recovery are explicit, including `session.compaction.failed`. Failed,
+  interrupted, idle, duplicate status and background/subagent completions must
+  not generate, and options reloads must not schedule a model call.
 - **Every generation is cancellable.** A debounced `AbortController` run backs
-  each suggestion; it is aborted when the visible session changes, a new
-  execution starts, compaction starts, suggestions are disabled, model changes
-  or the plugin unloads. Deduplicate the most recent 1,024 completion IDs
-  across the load. Typing/paste does not abort pending work.
+  each suggestion; it is aborted when the visible session changes, typing or
+  pasting occurs, a new execution starts, compaction starts, suggestions are
+  disabled, model changes or the plugin unloads. Deduplicate the most recent
+  1,024 completion IDs across the load.
 - **Own only the placeholder.** Use the textarea's public placeholder/color
   setters, never its buffer, for display. Synchronize through Solid effects and
   the public pre-render callback, preserving host updates and rich placeholders.
@@ -124,13 +128,12 @@ bash scripts/changelog.sh check
 - **No inline typing ghosts.** Only an empty eligible composer displays a
   next-prompt placeholder, including when unfocused. Acceptance requires focus,
   inserts editable text and never submits it.
-- **Retain only one suggestion for the visible session.** Typing/pasting hides
-  the preview without cancelling pending generation or discarding the completed
-  suggestion. Emptying the composer shows the result without another request,
-  including after accepting the ghost and deleting or undoing the inserted
-  text; focus changes never generate. New turns, session changes, disabling,
-  model changes and unload clear the retained value. Keep text bounded by
-  `maxChars` and no session history.
+- **Retain only one suggestion for the visible session.** Typing/pasting
+  aborts pending generation and hides the preview without discarding a
+  completed suggestion. Emptying the composer restores it without generation;
+  focus changes never generate. Acceptance, new turns, session changes,
+  disabling, model changes and unload clear the retained value. Keep text
+  bounded by `maxChars` and no session history.
 
 ## Verifying
 

@@ -960,7 +960,7 @@ test("accept layer has no target and its commands are enabled only for an eligib
   }
 })
 
-test("accepted suggestion returns when the composer is emptied or undone", async () => {
+test("accepted suggestion is cleared and does not return after undo or emptying", async () => {
   const harness = boot()
   let editor!: TextareaRenderable
   const claim = harness.slots.claims[0] as { render: (input: object) => JSX.Element }
@@ -996,13 +996,12 @@ test("accepted suggestion returns when the composer is emptied or undone", async
     editor.undo()
     expect(editor.plainText).toBe("")
     await frame()
-    expect(enabled()).toBe(true)
-    expect(accept.run()).not.toBe(false)
-    expect(editor.plainText).toBe("run the new test suite")
+    expect(enabled()).toBe(false)
+    expect(editor.plainText).toBe("")
 
     editor.setText("")
     await frame()
-    expect(enabled()).toBe(true)
+    expect(enabled()).toBe(false)
     expect(generations).toBe(1)
     expect(await log()).toContain("stub/suggest 1/1 accepted (100%)")
   } finally {
@@ -1406,7 +1405,7 @@ test("TUI subscribes to the same session events as Desktop and removes listeners
 })
 
 
-test("TUI typing during debounce does not cancel pending generation and restores on clear", async () => {
+test("TUI typing during debounce aborts pending generation", async () => {
   const harness = boot(100, 40, plugin, { idleDelayMs: 40 })
   let editor!: TextareaRenderable
   const claim = harness.slots.claims[0] as { render: (input: object) => JSX.Element }
@@ -1437,14 +1436,12 @@ test("TUI typing during debounce does not cancel pending generation and restores
     const acceptBefore = harness.commands.get("ghost.accept.tab")!
     expect(typeof acceptBefore.enabled === "function" ? acceptBefore.enabled() : acceptBefore.enabled).toBe(false)
     await tick(60)
-    expect(calls).toBe(1)
+    expect(calls).toBe(0)
     editor.setText("")
     await frame()
     const accept = harness.commands.get("ghost.accept.tab")!
-    expect(typeof accept.enabled === "function" ? accept.enabled() : accept.enabled).toBe(true)
-    expect(accept.run()).not.toBe(false)
-    expect(editor.plainText).toBe("run the test suite")
-    expect(calls).toBe(1)
+    expect(typeof accept.enabled === "function" ? accept.enabled() : accept.enabled).toBe(false)
+    expect(calls).toBe(0)
   } finally {
     composer.renderer.destroy()
     harness.unload()
@@ -1474,30 +1471,86 @@ test("TUI compaction recovery regenerates once and dedupes the same turn", async
     expect(calls).toBe(2)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
+    harness.emit("session.compaction.started", { id: "failed-start", data: { sessionID: "session-a" } })
+    harness.emit("session.compaction.failed", { id: "failed-end", data: { sessionID: "session-a" } })
+    await tick(30)
+    expect(calls).toBe(3)
+    await harness.dispatchSuggest("log")
+    expect(harness.lastAlert()?.message).toContain("suggestion retained")
   } finally {
     harness.unload()
   }
 })
 
-test("TUI retains a busy completion until an idle status event arrives", async () => {
-  const harness = boot(100, 40, plugin, { idleDelayMs: 0 })
+test("TUI idle status keeps the debounce and recovers a busy completion after the delay", async () => {
+  const harness = boot(100, 40, plugin, { idleDelayMs: 40 })
   let calls = 0
   try {
     harness.clientState.generateText = async () => {
       calls++
       return { text: "busy recovery suggestion" }
     }
+    harness.emitTurn("session.execution.succeeded", { id: "idle-turn", data: { sessionID: "session-a" } })
+    await tick(5)
+    harness.emit("session.status", { id: "idle-event", data: { sessionID: "session-a", status: { type: "idle" } } })
+    await tick(15)
+    expect(calls).toBe(0)
+    await tick(35)
+    expect(calls).toBe(1)
+    harness.emit("session.execution.started", { id: "busy-start", data: { sessionID: "session-a" } })
     harness.sessions.get("session-a")!.status = "running"
     harness.emitTurn("session.execution.succeeded", { id: "busy-turn", data: { sessionID: "session-a" } })
-    await tick(30)
-    expect(calls).toBe(0)
-    harness.sessions.get("session-a")!.status = "idle"
-    harness.emit("session.status", { id: "idle-event", data: { sessionID: "session-a", status: { type: "idle" } } })
-    await tick(30)
+    await tick(60)
     expect(calls).toBe(1)
+    harness.sessions.get("session-a")!.status = "idle"
+    harness.emit("session.status", { id: "busy-idle-event", data: { sessionID: "session-a", status: { type: "idle" } } })
+    await tick(15)
+    expect(calls).toBe(1)
+    await tick(35)
+    expect(calls).toBe(2)
     await harness.dispatchSuggest("log")
     expect(harness.lastAlert()?.message).toContain("suggestion retained")
   } finally {
+    harness.unload()
+  }
+})
+
+test("TUI typing cancels a busy completion before idle status arrives", async () => {
+  const harness = boot(100, 40, plugin, { idleDelayMs: 40 })
+  let editor!: TextareaRenderable
+  const claim = harness.slots.claims[0] as { render: (input: object) => JSX.Element }
+  const composer = await testRender(() => (
+    <box>
+      <textarea ref={(node: TextareaRenderable) => { editor = node }} />
+      {claim.render({ sessionID: "session-a", mode: "normal" })}
+    </box>
+  ))
+  const frame = () => harness.frame.callback!(0)
+  try {
+    let calls = 0
+    harness.clientState.generateText = async () => {
+      calls++
+      return { text: "busy recovery suggestion" }
+    }
+    Object.assign(editor, { getClipboardText: () => "" })
+    editor.focus()
+    Object.assign(harness.context.renderer, { currentFocusedEditor: editor })
+    harness.sessions.get("session-a")!.status = "running"
+    harness.emitTurn("session.execution.succeeded", { id: "busy-type-turn", data: { sessionID: "session-a" } })
+    await tick(60)
+    expect(calls).toBe(0)
+    harness.context.renderer.keyInput.emit(
+      "keypress",
+      new KeyEvent({ name: "x", ctrl: false, meta: false, shift: false, option: false, sequence: "x", raw: "x", number: false, eventType: "press", source: "raw" }),
+    )
+    editor.insertText("draft")
+    await frame()
+    harness.sessions.get("session-a")!.status = "idle"
+    harness.emit("session.status", { id: "busy-type-idle", data: { sessionID: "session-a", status: { type: "idle" } } })
+    await tick(80)
+    expect(calls).toBe(0)
+  } finally {
+    composer.renderer.destroy()
     harness.unload()
   }
 })
