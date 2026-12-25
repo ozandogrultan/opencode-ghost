@@ -1,5 +1,5 @@
 import { modelKey, parseModel, type SuggestionModel } from "./text"
-import { canonicalKey, isValidKey } from "./composer"
+import { canonicalKey, isValidKey } from "./keys"
 import { parseDisabledPaths } from "./paths"
 
 export type GhostOptions = {
