@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Install the ghost plugin into opencode's global cli.json.
+# Install the ghost plugin for OpenCode TUI/server and Desktop.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 src="$here/src"
 
-if [ ! -f "$src/tui.tsx" ]; then
-  echo "error: missing $src/tui.tsx" >&2
+if [ ! -f "$src/tui.tsx" ] || [ ! -f "$here/gui/plugin.toml" ]; then
+  echo "error: missing plugin sources in $here" >&2
   exit 1
 fi
 
@@ -80,6 +80,13 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-node "$here/scripts/install.mjs" "$src" ${unique_targets+"${unique_targets[@]}"}
+if ! command -v bun >/dev/null 2>&1; then
+  echo "error: bun is required to build the Desktop plugin bundle before installing; no files were changed" >&2
+  exit 1
+fi
+
+(cd "$here" && bun run build:gui) >/dev/null
+
+node "$here/scripts/install.mjs" "$here" ${unique_targets+"${unique_targets[@]}"}
 echo
 echo "Restart opencode to load it."

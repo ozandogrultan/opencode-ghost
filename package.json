@@ -1,7 +1,7 @@
 {
   "name": "opencode-ghost",
   "version": "1.7.0",
-  "description": "OpenCode ghost text autosuggest: suggests your next message as dimmed inline ghost text in the empty TUI composer, accepted with Tab or Right arrow.",
+  "description": "OpenCode ghost text autosuggest for the TUI and OpenCode Desktop: suggests your next message as dimmed inline ghost text in the empty composer, accepted with Tab or Right arrow.",
   "type": "module",
   "license": "MIT",
   "author": "Ozan Dogrultan",
@@ -22,13 +22,18 @@
     "prompt",
     "suggestion",
     "next-prompt",
-    "opencode-tui"
+    "opencode-tui",
+    "opencode-desktop"
   ],
   "exports": {
-    "./tui": "./src/tui.tsx"
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
+    "gui",
+    "!gui/controller.test.ts",
     "CHANGELOG.md",
     "LICENSE",
     "README.md"
@@ -38,24 +43,27 @@
   },
   "packageManager": "bun@1.5.0",
   "engines": {
-    "opencode": ">=2.4.0"
+    "opencode": ">=2.6.5"
   },
   "scripts": {
-    "prepare": "husky",
-    "test": "bun test && bash tests/changelog.sh",
-    "test:unit": "bun test",
+    "prepare": "husky && bun run build:gui",
+    "test": "bun run test:unit && bash tests/changelog.sh",
+    "test:unit": "bun run build:gui && bun test",
     "test:changelog": "bash tests/changelog.sh",
     "eval": "bun test/eval/run.ts",
-    "typecheck": "tsc --noEmit",
-    "lint:sh": "for script in install.sh tests/*.sh scripts/*.sh; do bash -n \"$script\" || exit; done && node --check scripts/install.mjs",
-    "prepublishOnly": "bun run test && bun run typecheck"
+    "build": "bun run build:gui",
+    "build:gui": "bun scripts/build-gui.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui/tsconfig.json",
+    "lint:sh": "for script in install.sh tests/*.sh scripts/*.sh; do bash -n \"$script\" || exit; done && node --check scripts/install.mjs && node --check scripts/build-gui.ts",
+    "prepublishOnly": "bun run test && bun run typecheck",
+    "prepack": "bun run build:gui"
   },
   "dependencies": {
     "@opentui/core": "^0.9.7",
     "@opentui/solid": "^0.9.7"
   },
   "peerDependencies": {
-    "@opencode/plugin": ">=2.4.0",
+    "@opencode/plugin": ">=2.6.5",
     "solid-js": "*"
   },
   "devDependencies": {

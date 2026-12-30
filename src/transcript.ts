@@ -117,6 +117,40 @@ export function buildTranscript(messages: readonly TranscriptMessage[], recentMe
   return `${text.join("\n")}\n\nTask: write the user's next message.`
 }
 
+type TurnMessage = { readonly type?: unknown; readonly id?: unknown }
+
+export function lastTurnKey(messages: readonly TurnMessage[]): string | undefined {
+  let lastAssistant: string | undefined
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (!message) continue
+    const id = typeof message.id === "string" && message.id ? message.id : `${String(message.type)}:${index}`
+    if (message.type === "assistant") {
+      lastAssistant ??= id
+      continue
+    }
+    if (message.type === "user") return `${id}:${lastAssistant ?? ""}`
+  }
+  return undefined
+}
+
+export function createTurnTracker(limit = 1024) {
+  const turns = new Map<string, string>()
+  return {
+    claim(sessionID: string, messages: readonly TurnMessage[]): boolean {
+      const key = lastTurnKey(messages)
+      if (!key || turns.get(sessionID) === key) return false
+      turns.set(sessionID, key)
+      if (turns.size > limit) turns.delete(turns.keys().next().value!)
+      return true
+    },
+    clear(sessionID?: string) {
+      if (sessionID === undefined) turns.clear()
+      else turns.delete(sessionID)
+    },
+  }
+}
+
 export function lastUserText(messages: readonly TranscriptMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]

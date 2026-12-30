@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { modelErrorKind, SuggestionModelError } from "../src/errors"
+import { fallbackReason, modelErrorKind, restoreModelFailure, snapshotModelFailure, SuggestionModelError } from "../src/errors"
 
 // Shape returned by OpenCode 2.4+ for POST /api/experimental/generate/text with an unknown model.
 const notFound = () => Object.assign(new Error("Model not found: openai/nope"), { _tag: "ModelNotFoundError", name: "ModelNotFoundError", providerID: "openai", modelID: "nope" })
@@ -39,6 +39,51 @@ describe("modelErrorKind", () => {
     let deep: Record<string, unknown> = { _tag: "ModelNotFoundError" }
     for (let i = 0; i < 20; i++) deep = { cause: deep }
     expect(modelErrorKind(deep)).toBeUndefined()
+  })
+})
+
+describe("RPC failure snapshots", () => {
+  test("preserve model, rate-limit and content-filter fields across the boundary", () => {
+    const notFoundError = snapshotModelFailure(notFound())
+    expect(notFoundError).toMatchObject({
+      tag: "ModelNotFoundError",
+      name: "ModelNotFoundError",
+      message: "Model not found: openai/nope",
+    })
+    expect(modelErrorKind(restoreModelFailure(notFoundError.message, notFoundError))).toBe("not-found")
+
+    const rateLimit = snapshotModelFailure(Object.assign(new Error("slow down"), {
+      _tag: "ProviderRequestError",
+      name: "ProviderRequestError",
+      reason: "rate_limit",
+      status: 429,
+      retryAfterMs: 1200,
+    }))
+    const restoredRateLimit = restoreModelFailure(rateLimit.message, rateLimit)
+    expect(fallbackReason(restoredRateLimit, 0)).toEqual({ reason: "rate limited", ms: 1200 })
+
+    const contentFilter = snapshotModelFailure(Object.assign(new Error("blocked by safety"), {
+      _tag: "ProviderRequestError",
+      name: "ProviderRequestError",
+      reason: "content_filter",
+      status: 403,
+    }))
+    const restoredContentFilter = restoreModelFailure(contentFilter.message, contentFilter)
+    expect(fallbackReason(restoredContentFilter, 0)).toBeUndefined()
+    expect(restoredContentFilter.message).toBe("blocked by safety")
+
+    const header = snapshotModelFailure({ status: 429, headers: { "Retry-After": "75" }, message: "too many requests" })
+    expect(fallbackReason(restoreModelFailure(header.message, header), 0)?.ms).toBe(75_000)
+    const wrapped = snapshotModelFailure(new Error("request failed", { cause: notFound() }))
+    expect(wrapped.message).toBe("Model not found: openai/nope")
+    expect(modelErrorKind(restoreModelFailure(wrapped.message, wrapped))).toBe("not-found")
+    const nested = snapshotModelFailure({ status: null, cause: { status: 429, message: "slow" } })
+    expect((restoreModelFailure(nested.message, nested) as Error & { status?: number }).status).toBe(429)
+    const nestedProvider = snapshotModelFailure(new Error("request failed", {
+      cause: Object.assign(new Error("auth failed"), { name: "ProviderRequestError", reason: "authentication" }),
+    }))
+    expect(nestedProvider).toMatchObject({ name: "ProviderRequestError", reason: "authentication", message: "auth failed" })
+    expect(fallbackReason(restoreModelFailure(nestedProvider.message, nestedProvider), 0)?.ms).toBe(600_000)
   })
 })
 

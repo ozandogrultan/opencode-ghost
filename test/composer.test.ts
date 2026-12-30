@@ -3,7 +3,7 @@ import { InternalKeyHandler, KeyEvent, type KeyHandler } from "@opentui/core"
 import { BoxRenderable, InputRenderable, TextareaRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { canonicalKey, isValidKey, removesOnly, composerAction, composerBlocker, editsComposer, keyName, locateComposerEditor, observeComposerInput, isComposerTextarea, type Editor, type EditorNode } from "../src/composer"
-import { createLifecycle } from "../src/lifecycle"
+import { createSessionLifecycle } from "../src/lifecycle"
 
 test("input cancellation runs before consuming keymap listeners, aborts active generation and cleans up", async () => {
   for (const name of ["backspace", "return", "x", "v"]) {
@@ -12,7 +12,7 @@ test("input cancellation runs before consuming keymap listeners, aborts active g
     let visible = true
     let signal: AbortSignal | undefined
     let finish!: () => void
-    const lifecycle = createLifecycle(0, () => true, async (_id, current) => {
+    const lifecycle = createSessionLifecycle(0, () => true, async (_id, current) => {
       signal = current
       await new Promise<void>((resolve) => { finish = resolve })
       if (!current.aborted) visible = true

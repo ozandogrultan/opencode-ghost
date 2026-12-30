@@ -11,15 +11,19 @@ cd opencode-ghost
 bun install
 ```
 
-There is no build step. `src/` holds the V2 plugin and its pure helpers,
-`test/` holds the bun tests, `tests/changelog.sh` and `scripts/changelog.sh` own the
-release bookkeeping, and `opencode` transpiles the TSX source at load time.
+`src/` holds the V2 TUI plugin, server RPC and shared helpers; `gui/` holds the
+OpenCode Desktop window plugin sources and manifest; `test/` holds the bun
+tests; `tests/changelog.sh` and `scripts/changelog.sh` own the release
+bookkeeping. TUI TSX is transpiled by `opencode` at load time, while the Desktop
+window plugin is bundled with `bun run build:gui`. Its generated `gui/index.js`
+is ignored by git and rebuilt on install, test and package steps.
 
 ## Before you open a PR
 
 Run the full check suite and make sure it passes:
 
 ```bash
+bun run build:gui    # rebuild gui/index.js from gui/init.ts
 bun run test         # bun test plus the changelog-tooling tests
 bun run typecheck    # tsc --noEmit
 bun run lint:sh      # bash -n on every script

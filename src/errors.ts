@@ -56,6 +56,107 @@ export function modelErrorKind(error: unknown): ModelErrorKind | undefined {
   return undefined
 }
 
+export type ModelFailureSnapshot = {
+  message: string
+  tag?: string
+  name?: string
+  code?: string
+  type?: string
+  reason?: string
+  status?: number
+  statusCode?: number
+  retryAfterMs?: number
+  retryAfter?: string
+}
+
+const snapshotKeys = ["_tag", "name", "code", "type", "reason"] as const
+
+/** Keep the provider failure fields Desktop needs without serializing arbitrary error graphs. */
+export function snapshotModelFailure(error: unknown): ModelFailureSnapshot {
+  const all = layers(error)
+  const top = error !== null && typeof error === "object" ? (error as Record<string, unknown>) : undefined
+  const firstString = (key: string) => {
+    for (const layer of all) {
+      const value = layer[key]
+      if (typeof value === "string" && value) return value
+    }
+    return undefined
+  }
+  const firstNumber = (key: string) => {
+    for (const layer of all) {
+      const raw = layer[key]
+      if (typeof raw === "number" && Number.isFinite(raw)) return raw
+      if (typeof raw === "string" && raw.trim() !== "") {
+        const value = Number(raw)
+        if (Number.isFinite(value)) return value
+      }
+    }
+    return undefined
+  }
+  const retryAfter = () => {
+    for (const layer of all) {
+      const headers = layer.headers ?? layer.responseHeaders
+      if (headers instanceof Headers) {
+        const value = headers.get("retry-after")
+        if (value) return value
+      } else if (headers && typeof headers === "object") {
+        for (const [key, value] of Object.entries(headers)) {
+          if (key.toLowerCase() === "retry-after" && (typeof value === "string" || typeof value === "number") && value !== "") return String(value)
+        }
+      }
+    }
+    return undefined
+  }
+  const informative = all.find((layer) =>
+    (typeof layer._tag === "string" && layer._tag) ||
+    (typeof layer.name === "string" && layer.name && layer.name !== "Error") ||
+    match(layer.message, MESSAGE_KINDS)
+  )?.message
+  const message = typeof informative === "string" && informative
+    ? informative
+    : typeof top?.message === "string" && top.message
+      ? top.message
+      : firstString("message") ?? (typeof error === "string" && error ? error : "Generation failed")
+  const snapshot: ModelFailureSnapshot = { message }
+  for (const key of snapshotKeys) {
+    const value = key === "name"
+      ? all.map((layer) => layer.name).find((item): item is string => typeof item === "string" && item !== "" && item !== "Error")
+      : firstString(key)
+    if (value !== undefined && value !== "Error") snapshot[key === "_tag" ? "tag" : key] = value
+  }
+  const status = firstNumber("status")
+  if (status !== undefined) snapshot.status = status
+  const statusCode = firstNumber("statusCode")
+  if (statusCode !== undefined) snapshot.statusCode = statusCode
+  const retryAfterMs = firstNumber("retryAfterMs")
+  if (retryAfterMs !== undefined) snapshot.retryAfterMs = retryAfterMs
+  const retryAfterHeader = retryAfter()
+  if (retryAfterHeader !== undefined) snapshot.retryAfter = retryAfterHeader
+  return snapshot
+}
+
+/** Rebuild the provider error shape from a declared RPC failure payload. */
+export function restoreModelFailure(message: string, data: unknown): Error {
+  const snapshot = data !== null && typeof data === "object" && !Array.isArray(data)
+    ? data as Record<string, unknown>
+    : {}
+  const text = typeof snapshot.message === "string" && snapshot.message ? snapshot.message : message
+  const error = new Error(text) as Error & Record<string, unknown>
+  if (typeof snapshot.name === "string" && snapshot.name) error.name = snapshot.name
+  if (typeof snapshot.tag === "string" && snapshot.tag) error._tag = snapshot.tag
+  for (const key of ["code", "type", "reason"]) {
+    if (typeof snapshot[key] === "string" && snapshot[key]) error[key] = snapshot[key]
+  }
+  for (const key of ["status", "statusCode", "retryAfterMs"]) {
+    const value = snapshot[key]
+    if (typeof value === "number" && Number.isFinite(value)) error[key] = value
+  }
+  if (typeof snapshot.retryAfter === "string" || typeof snapshot.retryAfter === "number") {
+    error.headers = { "retry-after": String(snapshot.retryAfter) }
+  }
+  return error
+}
+
 export function fallbackReason(error: unknown, now: number) {
   const all = layers(error)
   if (all.some(({ reason }) => reason === "content_filter" || reason === "invalid_request")) return undefined

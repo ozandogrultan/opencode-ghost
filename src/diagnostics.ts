@@ -87,6 +87,52 @@ export function formatDiagnostics(entries: readonly DiagnosticEntry[]): string {
   return entries.map(formatDiagnostic).join("\n")
 }
 
+export type DisplayTrackEntry = {
+  readonly id: unknown
+  readonly sessionID: string
+  readonly model: string
+  readonly chars: number
+  readonly status: string
+}
+
+/** Shared shown/hidden tracking for TUI and Desktop. `id` identifies one retained suggestion object. */
+export function createDisplayTracker(
+  log: Diagnostics,
+  usage: ReturnType<typeof createUsage>,
+  onDebug?: (entry: DiagnosticEntry) => void,
+) {
+  let counted: unknown
+  let lastDisplay: string | undefined
+  let lastID: unknown
+  return {
+    track(current: DisplayTrackEntry | undefined) {
+      if (!current) {
+        counted = undefined
+        lastDisplay = undefined
+        lastID = undefined
+        return
+      }
+      if (current.id !== lastID) {
+        lastID = current.id
+        lastDisplay = undefined
+      }
+      if (current.status === "shown" && counted !== current.id) {
+        counted = current.id
+        usage.count(current.model, "shown")
+      }
+      if (current.status === lastDisplay) return
+      lastDisplay = current.status
+      const recorded = log.record({
+        sessionID: current.sessionID,
+        outcome: current.status === "shown" ? "shown" : "hidden",
+        chars: current.chars,
+        ...(current.status === "shown" ? {} : { detail: current.status }),
+      })
+      onDebug?.(recorded)
+    },
+  }
+}
+
 export const USAGE_MODEL_LIMIT = 20
 
 /** Counts how many suggestions each model had shown and accepted, for the most recently used models. */

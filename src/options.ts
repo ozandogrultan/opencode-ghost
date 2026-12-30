@@ -1,6 +1,8 @@
 import { modelKey, parseModel, type SuggestionModel } from "./text"
-import { canonicalKey, isValidKey } from "./composer"
-import { parseDisabledPaths } from "./paths"
+import { canonicalKey, isValidKey } from "./keys"
+import { parseDisabledPaths as parseBrowserDisabledPaths } from "./paths-browser"
+
+export type DisabledPathParser = (value: unknown) => { paths: string[]; invalid: string[] }
 
 export type GhostOptions = {
   enabled?: boolean
@@ -67,6 +69,10 @@ const DEFAULTS = {
   recentMessages: 10,
 }
 
+const MAX_CHARS = 10_000
+const MAX_IDLE_DELAY_MS = 2_147_483_647
+const MAX_RECENT_MESSAGES = 1_000
+
 const REMOVED_OPTION_KEYS = ["endpoint", "apiKey", "internalSessionMarkerDir", "argHints"] as const
 
 export function removedOptionKeys(raw: Readonly<Record<string, unknown>> | undefined): string[] {
@@ -100,11 +106,17 @@ export function invalidFallbackModels(options: Readonly<Record<string, unknown>>
   return parseFallbackModels((options as GhostOptions | undefined)?.fallbackModels).invalid
 }
 
-export function invalidDisabledPaths(options: Readonly<Record<string, unknown>> | undefined): string[] {
+export function invalidDisabledPaths(
+  options: Readonly<Record<string, unknown>> | undefined,
+  parseDisabledPaths: DisabledPathParser = parseBrowserDisabledPaths,
+): string[] {
   return parseDisabledPaths((options as GhostOptions | undefined)?.disabledPaths).invalid
 }
 
-export function resolveOptions(options: Readonly<Record<string, unknown>> | undefined): ResolvedOptions {
+export function resolveOptions(
+  options: Readonly<Record<string, unknown>> | undefined,
+  parseDisabledPaths: DisabledPathParser = parseBrowserDisabledPaths,
+): ResolvedOptions {
   const input = (options ?? {}) as GhostOptions
   const maxChars = input.maxChars
   const idleDelayMs = input.idleDelayMs
@@ -118,11 +130,14 @@ export function resolveOptions(options: Readonly<Record<string, unknown>> | unde
     fallbackModels: parseFallbackModels(input.fallbackModels).models,
     disabledPaths: parseDisabledPaths(input.disabledPaths).paths,
     acceptKeys: acceptKeys.length > 0 ? acceptKeys : [...DEFAULTS.acceptKeys],
-    maxChars: typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULTS.maxChars,
+    maxChars:
+      typeof maxChars === "number" && Number.isInteger(maxChars) && maxChars > 0 && maxChars <= MAX_CHARS ? maxChars : DEFAULTS.maxChars,
     idleDelayMs:
-      typeof idleDelayMs === "number" && Number.isFinite(idleDelayMs) && idleDelayMs >= 0 ? idleDelayMs : DEFAULTS.idleDelayMs,
+      typeof idleDelayMs === "number" && Number.isFinite(idleDelayMs) && idleDelayMs >= 0 && idleDelayMs <= MAX_IDLE_DELAY_MS
+        ? idleDelayMs
+        : DEFAULTS.idleDelayMs,
     recentMessages:
-      typeof recentMessages === "number" && Number.isInteger(recentMessages) && recentMessages > 0
+      typeof recentMessages === "number" && Number.isInteger(recentMessages) && recentMessages > 0 && recentMessages <= MAX_RECENT_MESSAGES
         ? recentMessages
         : DEFAULTS.recentMessages,
     system: typeof input.system === "string" && input.system.trim() ? input.system : DEFAULT_SYSTEM,
@@ -158,4 +173,14 @@ export function suggestionModel(runtime: string | undefined, configured: string 
   const model = parseModel(spec)
   if (!model) throw new Error("Invalid suggestion model; set /suggest model provider/model")
   return model
+}
+
+
+export function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`
+  }
+  return JSON.stringify(value) ?? "undefined"
 }
